@@ -134,7 +134,8 @@ void restore_stack_value(fa_Job* job, const fa_JobValue* value) {
 /*
  * Value conversion helpers used by handlers and macro-generated operators.
  * They intentionally accept a few cross-kind casts because WASM op semantics
- * vary by opcode and are validated by the surrounding handler.
+ * vary by opcode and are validated by the surrounding handler. Float sources
+ * saturate: only invalid modules get here, but the cast must stay defined C.
  */
 bool job_value_to_u64(const fa_JobValue* value, u64* out) {
     if (!value || !out) {
@@ -156,10 +157,10 @@ bool job_value_to_u64(const fa_JobValue* value, u64* out) {
             }
             return true;
         case fa_job_value_f32:
-            *out = (u64)(value->payload.f32_value);
+            *out = trunc_sat_f64_to_i64(value->payload.f32_value, false);
             return true;
         case fa_job_value_f64:
-            *out = (u64)(value->payload.f64_value);
+            *out = trunc_sat_f64_to_i64(value->payload.f64_value, false);
             return true;
         case fa_job_value_ref:
             *out = value->payload.ref_value;
@@ -181,10 +182,10 @@ bool job_value_to_i64(const fa_JobValue* value, i64* out) {
             *out = value->payload.i64_value;
             return true;
         case fa_job_value_f32:
-            *out = (i64)value->payload.f32_value;
+            *out = (i64)trunc_sat_f64_to_i64(value->payload.f32_value, true);
             return true;
         case fa_job_value_f64:
-            *out = (i64)value->payload.f64_value;
+            *out = (i64)trunc_sat_f64_to_i64(value->payload.f64_value, true);
             return true;
         case fa_job_value_ref:
             *out = (i64)value->payload.ref_value;
@@ -292,37 +293,38 @@ bool job_value_matches_valtype(const fa_JobValue* value, uint8_t valtype) {
     }
 }
 
+/*
+ * Trapping truncations return false when the result does not fit. The bounds
+ * apply to the truncated value, so -0.9 is a valid unsigned zero, and they are
+ * exact powers of two: (double)INT64_MAX would round up and admit 2^63.
+ */
 bool trunc_f64_to_i32(double value, bool is_signed, u64* out) {
-    if (!out || isnan(value) || !isfinite(value)) {
-        return false;
-    }
-    const double min = is_signed ? (double)INT32_MIN : 0.0;
-    const double max = is_signed ? (double)INT32_MAX : (double)UINT32_MAX;
-    if (value < min || value > max) {
-        return false;
-    }
     const double truncated = trunc(value);
     if (is_signed) {
+        if (!out || !(truncated >= -2147483648.0 && truncated < 2147483648.0)) {
+            return false; /* includes NaN */
+        }
         *out = (u64)(i32)truncated;
     } else {
+        if (!out || !(truncated >= 0.0 && truncated < 4294967296.0)) {
+            return false;
+        }
         *out = (u64)(u32)truncated;
     }
     return true;
 }
 
 bool trunc_f64_to_i64(double value, bool is_signed, u64* out) {
-    if (!out || isnan(value) || !isfinite(value)) {
-        return false;
-    }
-    const double min = is_signed ? (double)INT64_MIN : 0.0;
-    const double max = is_signed ? (double)INT64_MAX : (double)UINT64_MAX;
-    if (value < min || value > max) {
-        return false;
-    }
     const double truncated = trunc(value);
     if (is_signed) {
+        if (!out || !(truncated >= -9223372036854775808.0 && truncated < 9223372036854775808.0)) {
+            return false;
+        }
         *out = (u64)(i64)truncated;
     } else {
+        if (!out || !(truncated >= 0.0 && truncated < 18446744073709551616.0)) {
+            return false;
+        }
         *out = (u64)truncated;
     }
     return true;

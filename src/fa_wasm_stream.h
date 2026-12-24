@@ -128,7 +128,8 @@ int wasm_instruction_stream_set_pc(WasmInstructionStream* stream, uint32_t offse
  * @param stream A pointer to the WasmInstructionStream.
  * @param[out] value Pointer to store the decoded ULEB128 value.
  * @param[out] bytes_read Pointer to store the number of bytes consumed from the stream for this value.
- * @return 0 on success, -1 on failure (e.g., out of bounds, malformed).
+ * @return 0 on success; -1 if the encoding is truncated or does not fit 32 bits,
+ * leaving the PC and value unchanged.
  */
 int wasm_instruction_stream_read_uleb128(WasmInstructionStream* stream, uint32_t* value, uint32_t* bytes_read);
 
@@ -139,7 +140,8 @@ int wasm_instruction_stream_read_uleb128(WasmInstructionStream* stream, uint32_t
  * @param stream A pointer to the WasmInstructionStream.
  * @param[out] value Pointer to store the decoded SLEB128 value.
  * @param[out] bytes_read Pointer to store the number of bytes consumed from the stream for this value.
- * @return 0 on success, -1 on failure (e.g., out of bounds, malformed).
+ * @return 0 on success; -1 if the encoding is truncated or does not fit 32 bits,
+ * leaving the PC and value unchanged.
  */
 int wasm_instruction_stream_read_sleb128(WasmInstructionStream* stream, int32_t* value, uint32_t* bytes_read);
 

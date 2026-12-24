@@ -2,6 +2,7 @@
 #include "fa_runtime.h"
 #include "fa_ops.h"
 #include "fa_sequence_internal.h"
+#include "fa_frame_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,38 +16,6 @@
 #include <dlfcn.h>
 #define FA_RUNTIME_HAS_DLOPEN 1
 #endif
-
-typedef struct {
-    uint32_t func_index;
-    uint8_t* body;
-    uint32_t body_size;
-    uint32_t pc;
-    uint32_t code_start;
-    fa_JobValue* locals;
-    uint32_t locals_count;
-    struct fa_RuntimeControlFrame* control_stack;
-    uint32_t control_depth;
-    uint32_t control_capacity;
-} fa_RuntimeCallFrame;
-
-typedef enum {
-    FA_CONTROL_BLOCK = 0,
-    FA_CONTROL_LOOP,
-    FA_CONTROL_IF
-} fa_RuntimeControlType;
-
-typedef struct fa_RuntimeControlFrame {
-    fa_RuntimeControlType type;
-    uint32_t start_pc;
-    uint32_t else_pc;
-    uint32_t end_pc;
-    uint8_t* param_types;
-    uint32_t param_count;
-    uint8_t* result_types;
-    uint32_t result_count;
-    bool preserve_stack;
-    size_t stack_height;
-} fa_RuntimeControlFrame;
 
 typedef struct fa_JitProgramCacheEntry {
     uint32_t func_index;
@@ -91,6 +60,9 @@ typedef struct fa_RuntimeHostTableBinding {
 
 #define FA_JIT_CACHE_OPS_INITIAL 64U
 #define FA_JIT_UPDATE_INTERVAL 64U
+/* Source instructions per serial run before returning to the runtime loop. */
+#define FA_SEQUENCE_BATCH_OPS 4096U
+#define FA_JIT_CACHE_RECORDS_INITIAL 32U
 
 static ptr fa_default_malloc(int size) {
     return malloc((size_t)size);
@@ -901,6 +873,13 @@ static int runtime_init_globals(fa_Runtime* runtime, const WasmModule* module) {
                     }
                     value = runtime->globals[global->init_index];
                     break;
+                case WASM_GLOBAL_INIT_REF_NULL:
+                    if (value.kind != fa_job_value_ref) {
+                        runtime_globals_reset(runtime);
+                        free(imported_overrides);
+                        return FA_RUNTIME_ERR_UNSUPPORTED;
+                    }
+                    break;
                 case WASM_GLOBAL_INIT_NONE:
                 default:
                     runtime_globals_reset(runtime);
@@ -1273,92 +1252,34 @@ static int runtime_control_reserve(fa_RuntimeCallFrame* frame, uint32_t count) {
     if (count <= frame->control_capacity) {
         return FA_RUNTIME_OK;
     }
-    const uint32_t previous_capacity = frame->control_capacity;
-    uint32_t next_capacity = frame->control_capacity ? frame->control_capacity * 2U : 8U;
+    uint32_t next_capacity = frame->control_capacity ? frame->control_capacity : 8U;
     while (next_capacity < count) {
+        if (next_capacity > UINT32_MAX / 2U) {
+            return FA_RUNTIME_ERR_OUT_OF_MEMORY;
+        }
         next_capacity *= 2U;
     }
     fa_RuntimeControlFrame* next = (fa_RuntimeControlFrame*)realloc(frame->control_stack, next_capacity * sizeof(fa_RuntimeControlFrame));
     if (!next) {
         return FA_RUNTIME_ERR_OUT_OF_MEMORY;
     }
-    if (next_capacity > previous_capacity) {
-        memset(next + previous_capacity, 0, (next_capacity - previous_capacity) * sizeof(fa_RuntimeControlFrame));
-    }
     frame->control_stack = next;
     frame->control_capacity = next_capacity;
     return FA_RUNTIME_OK;
 }
 
-static void runtime_control_frame_clear(fa_RuntimeControlFrame* entry) {
-    if (!entry) {
-        return;
-    }
-    free(entry->param_types);
-    free(entry->result_types);
-    entry->param_types = NULL;
-    entry->result_types = NULL;
-    entry->param_count = 0;
-    entry->result_count = 0;
-}
-
 static int runtime_control_push(fa_RuntimeCallFrame* frame,
+                                const fa_RuntimeBlock* block,
                                 fa_RuntimeControlType type,
-                                uint32_t start_pc,
-                                uint32_t else_pc,
-                                uint32_t end_pc,
-                                const uint32_t* param_types,
-                                uint32_t param_count,
-                                const uint32_t* result_types,
-                                uint32_t result_count,
-                                bool preserve_stack,
                                 size_t stack_height) {
-    if (!frame) {
+    if (!frame || !block) {
         return FA_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    const uint32_t next_depth = frame->control_depth + 1U;
-    int status = runtime_control_reserve(frame, next_depth);
+    int status = runtime_control_reserve(frame, frame->control_depth + 1U);
     if (status != FA_RUNTIME_OK) {
         return status;
     }
-    fa_RuntimeControlFrame* entry = &frame->control_stack[frame->control_depth];
-    runtime_control_frame_clear(entry);
-    entry->type = type;
-    entry->start_pc = start_pc;
-    entry->else_pc = else_pc;
-    entry->end_pc = end_pc;
-    entry->param_count = param_count;
-    entry->result_count = result_count;
-    if (param_count > 0) {
-        entry->param_types = (uint8_t*)malloc(param_count * sizeof(uint8_t));
-        if (!entry->param_types) {
-            return FA_RUNTIME_ERR_OUT_OF_MEMORY;
-        }
-        for (uint32_t i = 0; i < param_count; ++i) {
-            if (param_types[i] > UINT8_MAX) {
-                runtime_control_frame_clear(entry);
-                return FA_RUNTIME_ERR_UNSUPPORTED;
-            }
-            entry->param_types[i] = (uint8_t)param_types[i];
-        }
-    }
-    if (result_count > 0) {
-        entry->result_types = (uint8_t*)malloc(result_count * sizeof(uint8_t));
-        if (!entry->result_types) {
-            runtime_control_frame_clear(entry);
-            return FA_RUNTIME_ERR_OUT_OF_MEMORY;
-        }
-        for (uint32_t i = 0; i < result_count; ++i) {
-            if (result_types[i] > UINT8_MAX) {
-                runtime_control_frame_clear(entry);
-                return FA_RUNTIME_ERR_UNSUPPORTED;
-            }
-            entry->result_types[i] = (uint8_t)result_types[i];
-        }
-    }
-    entry->preserve_stack = preserve_stack;
-    entry->stack_height = stack_height;
-    frame->control_depth = next_depth;
+    fa_frame_control_push(frame, block, type, stack_height);
     return FA_RUNTIME_OK;
 }
 
@@ -1367,26 +1288,6 @@ static fa_RuntimeControlFrame* runtime_control_peek(fa_RuntimeCallFrame* frame, 
         return NULL;
     }
     return &frame->control_stack[frame->control_depth - 1U - label_depth];
-}
-
-static void runtime_control_pop_to(fa_RuntimeCallFrame* frame, uint32_t label_depth, bool keep_target) {
-    if (!frame || label_depth >= frame->control_depth) {
-        return;
-    }
-    const uint32_t target_index = frame->control_depth - 1U - label_depth;
-    const uint32_t new_depth = keep_target ? (target_index + 1U) : target_index;
-    for (uint32_t i = new_depth; i < frame->control_depth; ++i) {
-        runtime_control_frame_clear(&frame->control_stack[i]);
-    }
-    frame->control_depth = new_depth;
-}
-
-static void runtime_control_pop_one(fa_RuntimeCallFrame* frame) {
-    if (!frame || frame->control_depth == 0) {
-        return;
-    }
-    runtime_control_frame_clear(&frame->control_stack[frame->control_depth - 1U]);
-    frame->control_depth -= 1U;
 }
 
 static int runtime_init_value_from_valtype(fa_JobValue* out, uint32_t valtype) {
@@ -1438,25 +1339,22 @@ static int runtime_init_value_from_valtype(fa_JobValue* out, uint32_t valtype) {
     }
 }
 
-typedef struct {
-    const uint32_t* param_types;
-    uint32_t param_count;
-    const uint32_t* result_types;
-    uint32_t result_count;
-    uint32_t inline_result_type;
-} fa_RuntimeBlockSignature;
-
+/* Resolve a block type into borrowed type lists: module signatures for type
+ * indices, a static single-entry table for inline value types. */
 static int runtime_decode_block_signature(const fa_Runtime* runtime,
                                           int64_t block_type,
-                                          fa_RuntimeBlockSignature* sig) {
-    if (!sig) {
+                                          fa_RuntimeBlock* block) {
+    static const uint32_t kInlineTypes[] = {
+        VALTYPE_I32, VALTYPE_I64, VALTYPE_F32, VALTYPE_F64, VALTYPE_V128,
+        VALTYPE_FUNCREF, VALTYPE_EXTERNREF
+    };
+    if (!block) {
         return FA_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    sig->param_types = NULL;
-    sig->param_count = 0;
-    sig->result_types = NULL;
-    sig->result_count = 0;
-    sig->inline_result_type = 0;
+    block->param_types = NULL;
+    block->param_count = 0;
+    block->result_types = NULL;
+    block->result_count = 0;
 
     if (block_type == -64 || block_type == 0x40) {
         return FA_RUNTIME_OK;
@@ -1470,42 +1368,22 @@ static int runtime_decode_block_signature(const fa_Runtime* runtime,
             return FA_RUNTIME_ERR_UNSUPPORTED;
         }
         const WasmFunctionType* type = &runtime->module->types[type_index];
-        sig->param_types = type->param_types;
-        sig->param_count = type->num_params;
-        sig->result_types = type->result_types;
-        sig->result_count = type->num_results;
+        block->param_types = type->param_types;
+        block->param_count = type->num_params;
+        block->result_types = type->result_types;
+        block->result_count = type->num_results;
         return FA_RUNTIME_OK;
     }
 
-    switch (block_type) {
-        case -1:
-            sig->inline_result_type = VALTYPE_I32;
-            sig->result_types = &sig->inline_result_type;
-            sig->result_count = 1;
+    /* Inline value types are single-byte SLEB128: bit pattern & 0x7F. */
+    for (size_t i = 0; i < sizeof(kInlineTypes) / sizeof(kInlineTypes[0]); ++i) {
+        if (block_type == (int64_t)kInlineTypes[i] - 0x80) {
+            block->result_types = &kInlineTypes[i];
+            block->result_count = 1;
             return FA_RUNTIME_OK;
-        case -2:
-            sig->inline_result_type = VALTYPE_I64;
-            sig->result_types = &sig->inline_result_type;
-            sig->result_count = 1;
-            return FA_RUNTIME_OK;
-        case -3:
-            sig->inline_result_type = VALTYPE_F32;
-            sig->result_types = &sig->inline_result_type;
-            sig->result_count = 1;
-            return FA_RUNTIME_OK;
-        case -4:
-            sig->inline_result_type = VALTYPE_F64;
-            sig->result_types = &sig->inline_result_type;
-            sig->result_count = 1;
-            return FA_RUNTIME_OK;
-        case -5:
-            sig->inline_result_type = VALTYPE_V128;
-            sig->result_types = &sig->inline_result_type;
-            sig->result_count = 1;
-            return FA_RUNTIME_OK;
-        default:
-            return FA_RUNTIME_ERR_UNSUPPORTED;
+        }
     }
+    return FA_RUNTIME_ERR_UNSUPPORTED;
 }
 
 static void fa_Runtime_resetJobState(fa_Job* job) {
@@ -1525,36 +1403,66 @@ static fa_RuntimeCallFrame* runtime_alloc_frames(fa_Runtime* runtime) {
     return (fa_RuntimeCallFrame*)calloc(capacity, sizeof(fa_RuntimeCallFrame));
 }
 
-static void runtime_free_frames(fa_Runtime* runtime, fa_RuntimeCallFrame* frames) {
-    (void)runtime;
-    free(frames);
-}
-
-static void runtime_free_frame_resources(fa_RuntimeCallFrame* frame) {
-    if (!frame) {
+static void runtime_function_code_free(fa_Runtime* runtime, uint32_t function_index) {
+    if (!runtime || !runtime->function_code || function_index >= runtime->function_code_count) {
         return;
     }
-    if (frame->body) {
-        free(frame->body);
-        frame->body = NULL;
+    fa_RuntimeFunctionCode* code = runtime->function_code[function_index];
+    if (!code) {
+        return;
     }
-    if (frame->locals) {
-        free(frame->locals);
-        frame->locals = NULL;
+    runtime->function_code[function_index] = NULL;
+    runtime->function_code_bytes -= code->bytes;
+    free(code->blocks);
+    free(code->owned_body);
+    free(code);
+}
+
+static void runtime_function_code_clear(fa_Runtime* runtime) {
+    if (!runtime) {
+        return;
     }
-    if (frame->control_stack) {
-        for (uint32_t i = 0; i < frame->control_depth; ++i) {
-            runtime_control_frame_clear(&frame->control_stack[i]);
-        }
-        free(frame->control_stack);
-        frame->control_stack = NULL;
+    for (uint32_t i = 0; i < runtime->function_code_count; ++i) {
+        runtime_function_code_free(runtime, i);
     }
+    free(runtime->function_code);
+    runtime->function_code = NULL;
+    runtime->function_code_count = 0;
+    runtime->function_code_bytes = 0;
+}
+
+/* Drop one activation; an idle function is kept only within the budget. */
+static void runtime_function_code_release(fa_Runtime* runtime, uint32_t function_index) {
+    fa_RuntimeFunctionCode* code = runtime->function_code[function_index];
+    if (code && code->active_frames > 0 && --code->active_frames == 0 &&
+        runtime->function_code_bytes > runtime->function_code_budget) {
+        runtime_function_code_free(runtime, function_index);
+    }
+}
+
+static void runtime_release_frame(fa_Runtime* runtime, fa_RuntimeCallFrame* frame) {
+    if (frame->code) {
+        runtime_function_code_release(runtime, frame->func_index);
+        frame->code = NULL;
+    }
+    frame->body = NULL;
     frame->body_size = 0;
     frame->pc = 0;
-    frame->code_start = 0;
     frame->locals_count = 0;
     frame->control_depth = 0;
-    frame->control_capacity = 0;
+}
+
+static void runtime_free_frames(fa_Runtime* runtime, fa_RuntimeCallFrame* frames) {
+    if (!runtime || !frames) {
+        return;
+    }
+    const size_t capacity = runtime->max_call_depth ? runtime->max_call_depth : 64U;
+    /* Slots are used in depth order, so an untouched slot ends the list. */
+    for (size_t i = 0; i < capacity && frames[i].control_stack; ++i) {
+        free(frames[i].locals);
+        free(frames[i].control_stack);
+    }
+    free(frames);
 }
 
 static size_t runtime_jit_program_bytes_for_ops(size_t opcode_count) {
@@ -1569,6 +1477,9 @@ static void runtime_jit_cache_release_program(fa_Runtime* runtime, fa_JitProgram
         runtime->jit_cache_bytes -= entry->program_bytes;
     }
     fa_jit_program_free(&entry->program);
+    if (runtime) {
+        runtime->jit_program_epoch++;
+    }
     entry->program_bytes = 0;
     entry->prepared_count = 0;
     entry->prepared_source_count = 0;
@@ -1607,9 +1518,6 @@ static void runtime_jit_cache_clear(fa_Runtime* runtime) {
     runtime->jit_cache_bytes = 0;
     runtime->jit_cache_eviction_cursor = 0;
     runtime->jit_cache_prescanned = false;
-    runtime->host_bindings = NULL;
-    runtime->host_binding_count = 0;
-    runtime->host_binding_capacity = 0;
 }
 
 static void runtime_jit_cache_evict_entry(fa_Runtime* runtime, fa_JitProgramCacheEntry* entry) {
@@ -2105,6 +2013,19 @@ static int runtime_jit_prescan_function(fa_Runtime* runtime,
     return FA_RUNTIME_OK;
 }
 
+/* Records one function may hold: its chunk allowance and the byte budget. */
+static size_t runtime_jit_capped_ops(const fa_Runtime* runtime, size_t opcode_count) {
+    const fa_JitBudget* budget = &runtime->jit_context.decision.budget;
+    if (budget->max_ops_per_function > 0 && opcode_count > budget->max_ops_per_function) {
+        opcode_count = budget->max_ops_per_function;
+    }
+    const size_t bytes = (size_t)budget->cache_budget_bytes;
+    if (bytes && opcode_count > bytes / sizeof(fa_JitPreparedOp)) {
+        opcode_count = bytes / sizeof(fa_JitPreparedOp);
+    }
+    return opcode_count;
+}
+
 static bool runtime_jit_precompile_allowed(const fa_Runtime* runtime) {
     if (!runtime) {
         return false;
@@ -2126,7 +2047,6 @@ static int runtime_jit_cache_prescan(fa_Runtime* runtime) {
     }
     const bool allow_precompile = runtime_jit_precompile_allowed(runtime);
     const size_t budget_bytes = (size_t)runtime->jit_context.decision.budget.cache_budget_bytes;
-    const uint32_t max_ops_per_chunk = runtime->jit_context.decision.budget.max_ops_per_chunk;
     const uint32_t max_chunks = runtime->jit_context.decision.budget.max_chunks;
     uint32_t precompiled = 0;
     for (uint32_t i = 0; i < runtime->module->num_functions; ++i) {
@@ -2137,25 +2057,23 @@ static int runtime_jit_cache_prescan(fa_Runtime* runtime) {
         if (!entry) {
             return FA_RUNTIME_ERR_INVALID_ARGUMENT;
         }
-        uint8_t* body = wasm_load_function_body(runtime->module, i);
+        uint8_t* loaded = NULL;
+        const uint8_t* body = wasm_function_body_view(runtime->module, i);
+        if (!body) {
+            body = loaded = wasm_load_function_body(runtime->module, i);
+        }
         if (!body) {
             return FA_RUNTIME_ERR_STREAM;
         }
         int status = runtime_jit_prescan_function(runtime, entry, body, entry->body_size);
-        free(body);
+        free(loaded);
         if (status != FA_RUNTIME_OK) {
             return status;
         }
         if (allow_precompile && entry->count > 0) {
             if (max_chunks == 0 || precompiled < max_chunks) {
                 if (budget_bytes > 0) {
-                    size_t opcode_count = entry->count;
-                    if (max_ops_per_chunk > 0 && opcode_count > max_ops_per_chunk) {
-                        opcode_count = max_ops_per_chunk;
-                    }
-                    if (opcode_count > budget_bytes / sizeof(fa_JitPreparedOp)) {
-                        opcode_count = budget_bytes / sizeof(fa_JitPreparedOp);
-                    }
+                    const size_t opcode_count = runtime_jit_capped_ops(runtime, entry->count);
                     const size_t estimate = runtime_jit_program_bytes_for_ops(opcode_count);
                     if (runtime->jit_cache_bytes + estimate <= budget_bytes) {
                         if (runtime_jit_prepare_program(runtime, entry, opcode_count)) {
@@ -2174,11 +2092,15 @@ static int runtime_jit_record_opcode(fa_Runtime* runtime, fa_RuntimeCallFrame* f
     if (!runtime || !frame) {
         return FA_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    fa_JitProgramCacheEntry* entry = runtime_jit_cache_entry(runtime, frame->func_index);
-    if (entry) {
-        int status = runtime_jit_cache_record_opcode(entry, opcode_pc, opcode);
-        if (status != FA_RUNTIME_OK) {
-            return status;
+    /* Opcode/offset bookkeeping only feeds preparation. Skip it (about four
+     * bytes per body byte) where microcode can never run, as on small targets. */
+    if (fa_ops_microcode_enabled()) {
+        fa_JitProgramCacheEntry* entry = runtime_jit_cache_entry(runtime, frame->func_index);
+        if (entry) {
+            int status = runtime_jit_cache_record_opcode(entry, opcode_pc, opcode);
+            if (status != FA_RUNTIME_OK) {
+                return status;
+            }
         }
     }
     runtime->jit_stats.decoded_ops++;
@@ -2189,30 +2111,37 @@ static int runtime_jit_record_opcode(fa_Runtime* runtime, fa_RuntimeCallFrame* f
     return FA_RUNTIME_OK;
 }
 
+/* Prepare the first opcode_count recorded opcodes. An existing program is
+ * extended in place, so bound records survive while a function warms up; storage
+ * grows geometrically up to the per-function cap. */
 static bool runtime_jit_prepare_program(fa_Runtime* runtime, fa_JitProgramCacheEntry* entry, size_t opcode_count) {
     if (!runtime || !entry || opcode_count == 0) {
         return false;
     }
-    runtime->jit_program_prepare_calls++;
-    const size_t estimate_bytes = runtime_jit_program_bytes_for_ops(opcode_count);
-    if (!runtime_jit_cache_reserve_bytes(runtime, estimate_bytes, entry->func_index)) {
+    if (!entry->ready) {
+        runtime_jit_cache_release_program(runtime, entry);
+    }
+    size_t capacity = entry->program.capacity;
+    if (opcode_count > capacity) {
+        runtime->jit_program_prepare_calls++;
+        capacity = capacity ? capacity : FA_JIT_CACHE_RECORDS_INITIAL;
+        while (capacity < opcode_count) {
+            capacity *= 2U;
+        }
+        const size_t cap = runtime_jit_capped_ops(runtime, capacity);
+        capacity = cap > opcode_count ? cap : opcode_count;
+        if (!runtime_jit_cache_reserve_bytes(runtime, runtime_jit_program_bytes_for_ops(capacity), entry->func_index)) {
+            return false;
+        }
+        runtime->jit_program_epoch++;
+    }
+    if (!fa_jit_program_extend(&entry->program, entry->opcodes, opcode_count, capacity)) {
+        runtime_jit_cache_release_program(runtime, entry);
         return false;
     }
-    fa_JitProgram temp;
-    fa_jit_program_init(&temp);
-    if (!fa_jit_prepare_program_from_opcodes(entry->opcodes, opcode_count, &temp)) {
-        fa_jit_program_free(&temp);
-        return false;
-    }
-    const size_t program_bytes = fa_jit_program_estimate_bytes(&temp);
-    if (!runtime_jit_cache_reserve_bytes(runtime, program_bytes, entry->func_index)) {
-        fa_jit_program_free(&temp);
-        return false;
-    }
-    runtime_jit_cache_release_program(runtime, entry);
-    entry->program = temp;
+    const size_t program_bytes = fa_jit_program_estimate_bytes(&entry->program);
+    runtime->jit_cache_bytes = runtime->jit_cache_bytes - entry->program_bytes + program_bytes;
     entry->program_bytes = program_bytes;
-    runtime->jit_cache_bytes += program_bytes;
     entry->prepared_count = entry->program.count;
     entry->prepared_source_count = opcode_count;
     entry->ready = true;
@@ -2239,18 +2168,10 @@ static void runtime_jit_maybe_prepare(fa_Runtime* runtime, fa_RuntimeCallFrame* 
             return;
         }
     }
-    size_t opcode_count = entry->count;
-    if (runtime->jit_context.decision.budget.max_ops_per_chunk > 0 &&
-        opcode_count > runtime->jit_context.decision.budget.max_ops_per_chunk) {
-        opcode_count = runtime->jit_context.decision.budget.max_ops_per_chunk;
-    }
-    const size_t byte_budget = (size_t)runtime->jit_context.decision.budget.cache_budget_bytes;
-    if (byte_budget && opcode_count > byte_budget / sizeof(fa_JitPreparedOp)) {
-        opcode_count = byte_budget / sizeof(fa_JitPreparedOp);
-    }
+    const size_t opcode_count = runtime_jit_capped_ops(runtime, entry->count);
     if (!opcode_count) return;
-    /* Compare against the budget-capped target: bodies larger than
-     * max_ops_per_chunk stay prepared once their capped prefix is built,
+    /* Compare against the budget-capped target: bodies larger than the
+     * per-function allowance stay prepared once their capped prefix is built,
      * instead of re-preparing on every executed instruction. */
     if (entry->ready && entry->prepared_source_count >= opcode_count) {
         return;
@@ -2692,29 +2613,6 @@ static int runtime_stack_check_types_u32(const fa_JobStack* stack, const uint32_
     return FA_RUNTIME_OK;
 }
 
-static int runtime_stack_check_types_u8(const fa_JobStack* stack, const uint8_t* types, uint32_t count) {
-    if (!stack) {
-        return FA_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
-    if (count == 0) {
-        return FA_RUNTIME_OK;
-    }
-    if (!types) {
-        return FA_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
-    if (stack->size < count) {
-        return FA_RUNTIME_ERR_TRAP;
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        const fa_JobValue* value = fa_JobStack_peek(stack, i);
-        const uint32_t type_index = count - 1U - i;
-        if (!value || !runtime_job_value_matches_valtype(value, types[type_index])) {
-            return FA_RUNTIME_ERR_TRAP;
-        }
-    }
-    return FA_RUNTIME_OK;
-}
-
 static bool runtime_job_value_to_u64(const fa_JobValue* value, u64* out) {
     if (!value || !out) {
         return false;
@@ -2727,10 +2625,10 @@ static bool runtime_job_value_to_u64(const fa_JobValue* value, u64* out) {
             *out = (u64)value->payload.i64_value;
             return true;
         case fa_job_value_f32:
-            *out = (u64)value->payload.f32_value;
+            *out = trunc_sat_f64_to_i64(value->payload.f32_value, false);
             return true;
         case fa_job_value_f64:
-            *out = (u64)value->payload.f64_value;
+            *out = trunc_sat_f64_to_i64(value->payload.f64_value, false);
             return true;
         case fa_job_value_ref:
             *out = value->payload.ref_value;
@@ -2754,114 +2652,198 @@ static int runtime_push_reg_value(fa_Job* job, const void* data, size_t size) {
     return fa_JobRegWindow_push(job, data, size) ? FA_RUNTIME_OK : FA_RUNTIME_ERR_TRAP;
 }
 
-static int runtime_parse_locals(fa_Runtime* runtime, fa_RuntimeCallFrame* frame) {
-    if (!frame || !frame->body) {
-        return FA_RUNTIME_ERR_STREAM;
-    }
+/* Walk the local declarations. Without locals, validate types and report the
+ * total (parameters included) and where the instructions start; with locals,
+ * zero-initialize every declared local after the parameters. */
+static int runtime_parse_locals(const uint8_t* body,
+                                uint32_t body_size,
+                                uint32_t param_count,
+                                fa_JobValue* locals,
+                                uint32_t* locals_count_out,
+                                uint32_t* code_start_out) {
     uint32_t cursor = 0;
-    uint64_t local_decl_count = 0;
-    int status = runtime_read_uleb128(frame->body, frame->body_size, &cursor, &local_decl_count);
+    uint64_t declarations = 0;
+    int status = runtime_read_uleb128(body, body_size, &cursor, &declarations);
     if (status != FA_RUNTIME_OK) {
         return status;
     }
-
-    uint64_t* decl_counts = NULL;
-    uint8_t* decl_types = NULL;
-    if (local_decl_count > 0) {
-        decl_counts = (uint64_t*)calloc(local_decl_count, sizeof(uint64_t));
-        decl_types = (uint8_t*)calloc(local_decl_count, sizeof(uint8_t));
-        if (!decl_counts || !decl_types) {
-            free(decl_counts);
-            free(decl_types);
-            return FA_RUNTIME_ERR_OUT_OF_MEMORY;
-        }
-    }
-
-    for (uint64_t i = 0; i < local_decl_count; ++i) {
+    uint64_t total = param_count;
+    for (uint64_t i = 0; i < declarations; ++i) {
         uint64_t repeat = 0;
-        status = runtime_read_uleb128(frame->body, frame->body_size, &cursor, &repeat);
+        status = runtime_read_uleb128(body, body_size, &cursor, &repeat);
         if (status != FA_RUNTIME_OK) {
-            goto cleanup_decl;
+            return status;
         }
-        if (cursor >= frame->body_size) {
-            status = FA_RUNTIME_ERR_STREAM;
-            goto cleanup_decl;
+        if (cursor >= body_size) {
+            return FA_RUNTIME_ERR_STREAM;
         }
-        uint8_t valtype = frame->body[cursor++];
-        decl_counts[i] = repeat;
-        decl_types[i] = valtype;
-    }
-
-    uint32_t param_count = 0;
-    uint32_t type_index = 0;
-    if (runtime && runtime->module) {
-        if (frame->func_index >= runtime->module->num_functions) {
-            status = FA_RUNTIME_ERR_INVALID_ARGUMENT;
-            goto cleanup_decl;
+        fa_JobValue zero;
+        const uint8_t valtype = body[cursor++];
+        if (repeat > UINT32_MAX - total) {
+            return FA_RUNTIME_ERR_UNSUPPORTED;
         }
-        type_index = runtime->module->functions[frame->func_index].type_index;
-        if (type_index >= runtime->module->num_types) {
-            status = FA_RUNTIME_ERR_INVALID_ARGUMENT;
-            goto cleanup_decl;
+        status = runtime_init_value_from_valtype(&zero, valtype);
+        if (status != FA_RUNTIME_OK && repeat > 0) {
+            return status;
         }
-        param_count = runtime->module->types[type_index].num_params;
-    }
-
-    uint64_t total_locals = param_count;
-    for (uint64_t i = 0; i < local_decl_count; ++i) {
-        if (decl_counts[i] > UINT32_MAX - total_locals) {
-            status = FA_RUNTIME_ERR_UNSUPPORTED;
-            goto cleanup_decl;
-        }
-        total_locals += decl_counts[i];
-    }
-    if (total_locals > UINT32_MAX) {
-        status = FA_RUNTIME_ERR_UNSUPPORTED;
-        goto cleanup_decl;
-    }
-
-    fa_JobValue* locals = NULL;
-    if (total_locals > 0) {
-        locals = (fa_JobValue*)calloc((size_t)total_locals, sizeof(fa_JobValue));
-        if (!locals) {
-            status = FA_RUNTIME_ERR_OUT_OF_MEMORY;
-            goto cleanup_decl;
-        }
-    }
-
-    uint32_t local_index = 0;
-    if (runtime && runtime->module) {
-        for (uint32_t i = 0; i < param_count; ++i) {
-            status = runtime_init_value_from_valtype(&locals[local_index], runtime->module->types[type_index].param_types[i]);
-            if (status != FA_RUNTIME_OK) {
-                free(locals);
-                goto cleanup_decl;
+        if (locals) {
+            for (uint64_t j = 0; j < repeat; ++j) {
+                locals[total + j] = zero;
             }
-            local_index++;
         }
+        total += repeat;
     }
+    if (locals_count_out) {
+        *locals_count_out = (uint32_t)total;
+    }
+    if (code_start_out) {
+        *code_start_out = cursor;
+    }
+    return FA_RUNTIME_OK;
+}
 
-    for (uint64_t i = 0; i < local_decl_count; ++i) {
-        for (uint64_t j = 0; j < decl_counts[i]; ++j) {
-            status = runtime_init_value_from_valtype(&locals[local_index], decl_types[i]);
-            if (status != FA_RUNTIME_OK) {
-                free(locals);
-                goto cleanup_decl;
+/* Resolve every block/loop/if in one forward pass. While a block is open its
+ * end_pc holds the enclosing block's index + 1. Any decode problem leaves the
+ * table invalid: the per-instruction path then reports it only if reached. */
+static bool runtime_scan_function_blocks(const fa_Runtime* runtime, fa_RuntimeFunctionCode* code) {
+    uint32_t cursor = code->code_start;
+    uint32_t open = 0;
+    uint32_t capacity = 0;
+    while (cursor < code->body_size) {
+        const uint32_t opcode_pc = cursor;
+        const uint8_t opcode = code->body[cursor++];
+        if (opcode >= 0x02 && opcode <= 0x04) {
+            fa_RuntimeBlock block;
+            int64_t block_type = 0;
+            if (runtime_read_sleb128(code->body, code->body_size, &cursor, &block_type) != FA_RUNTIME_OK ||
+                runtime_decode_block_signature(runtime, block_type, &block) != FA_RUNTIME_OK) {
+                return false;
             }
-            local_index++;
+            block.opcode_pc = opcode_pc;
+            block.body_pc = cursor;
+            block.else_pc = 0;
+            block.end_pc = open;
+            if (code->block_count == capacity) {
+                /* Every block takes at least three body bytes: no overflow. */
+                capacity = capacity ? capacity * 2U : 4U;
+                fa_RuntimeBlock* blocks = (fa_RuntimeBlock*)realloc(code->blocks, capacity * sizeof(*blocks));
+                if (!blocks) {
+                    return false;
+                }
+                code->blocks = blocks;
+            }
+            code->blocks[code->block_count++] = block;
+            open = code->block_count;
+        } else if (opcode == 0x05) {
+            if (open && code->blocks[open - 1U].else_pc == 0) {
+                code->blocks[open - 1U].else_pc = cursor;
+            }
+        } else if (opcode == 0x0B) {
+            if (!open) {
+                return true;
+            }
+            fa_RuntimeBlock* block = &code->blocks[open - 1U];
+            open = block->end_pc;
+            block->end_pc = cursor;
+        } else if (runtime_skip_immediates(code->body, code->body_size, runtime, &cursor, opcode) != FA_RUNTIME_OK) {
+            return false;
         }
     }
+    return false;
+}
 
-    frame->locals = locals;
-    frame->locals_count = (uint32_t)total_locals;
-    frame->code_start = cursor;
-    frame->pc = cursor;
-    status = FA_RUNTIME_OK;
+static int runtime_load_function_code(fa_Runtime* runtime, uint32_t function_index, fa_RuntimeFunctionCode** out) {
+    if (!runtime->function_code || function_index >= runtime->function_code_count) {
+        return FA_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (runtime->function_code[function_index]) {
+        *out = runtime->function_code[function_index];
+        return FA_RUNTIME_OK;
+    }
+    const WasmFunction* function = &runtime->module->functions[function_index];
+    if (function->type_index >= runtime->module->num_types) {
+        return FA_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    const WasmFunctionType* type = &runtime->module->types[function->type_index];
+    if ((type->num_params > 0 && !type->param_types) || (type->num_results > 0 && !type->result_types)) {
+        return FA_RUNTIME_ERR_TRAP;
+    }
+    fa_RuntimeFunctionCode* code = (fa_RuntimeFunctionCode*)calloc(1, sizeof(*code));
+    if (!code) {
+        return FA_RUNTIME_ERR_OUT_OF_MEMORY;
+    }
+    code->type = type;
+    code->body_size = function->body_size;
+    code->body = wasm_function_body_view(runtime->module, function_index);
+    if (!code->body) {
+        code->body = code->owned_body = wasm_load_function_body(runtime->module, function_index);
+    }
+    int status = code->body ? FA_RUNTIME_OK : FA_RUNTIME_ERR_STREAM;
+    fa_JobValue dummy;
+    for (uint32_t i = 0; status == FA_RUNTIME_OK && i < type->num_params; ++i) {
+        status = runtime_init_value_from_valtype(&dummy, type->param_types[i]);
+    }
+    for (uint32_t i = 0; status == FA_RUNTIME_OK && i < type->num_results; ++i) {
+        status = runtime_init_value_from_valtype(&dummy, type->result_types[i]);
+    }
+    if (status == FA_RUNTIME_OK) {
+        status = runtime_parse_locals(code->body, code->body_size, type->num_params, NULL,
+                                      &code->locals_count, &code->code_start);
+    }
+    if (status != FA_RUNTIME_OK) {
+        free(code->owned_body);
+        free(code);
+        return status;
+    }
+    code->blocks_valid = runtime_scan_function_blocks(runtime, code);
+    if (!code->blocks_valid) {
+        free(code->blocks);
+        code->blocks = NULL;
+        code->block_count = 0;
+    }
+    code->bytes = sizeof(*code) + (size_t)code->block_count * sizeof(*code->blocks) +
+                  (code->owned_body ? code->body_size : 0U);
+    runtime->function_code_bytes += code->bytes;
+    runtime->function_code[function_index] = code;
+    *out = code;
+    return FA_RUNTIME_OK;
+}
 
-cleanup_decl:
-    free(decl_counts);
-    free(decl_types);
-    return status;
+/* Find the block starting at opcode_pc and move frame->pc past its type. */
+static int runtime_resolve_block(const fa_Runtime* runtime,
+                                 fa_RuntimeCallFrame* frame,
+                                 uint32_t opcode_pc,
+                                 fa_RuntimeBlock* out) {
+    const fa_RuntimeFunctionCode* code = frame->code;
+    if (code && code->blocks_valid) {
+        uint32_t low = 0;
+        uint32_t high = code->block_count;
+        while (low < high) {
+            const uint32_t middle = low + (high - low) / 2U;
+            if (code->blocks[middle].opcode_pc < opcode_pc) {
+                low = middle + 1U;
+            } else {
+                high = middle;
+            }
+        }
+        if (low < code->block_count && code->blocks[low].opcode_pc == opcode_pc) {
+            *out = code->blocks[low];
+            frame->pc = out->body_pc;
+            return FA_RUNTIME_OK;
+        }
+    }
+    int64_t block_type = 0;
+    int status = runtime_read_sleb128(frame->body, frame->body_size, &frame->pc, &block_type);
+    if (status != FA_RUNTIME_OK) {
+        return status;
+    }
+    status = runtime_decode_block_signature(runtime, block_type, out);
+    if (status != FA_RUNTIME_OK) {
+        return status;
+    }
+    out->opcode_pc = opcode_pc;
+    out->body_pc = frame->pc;
+    return runtime_scan_block(frame->body, frame->body_size, runtime, frame->pc, &out->else_pc, &out->end_pc);
 }
 
 static int runtime_check_function_trap(fa_Runtime* runtime, uint32_t function_index) {
@@ -2917,33 +2899,29 @@ static int runtime_call_imported(fa_Runtime* runtime, fa_Job* job, uint32_t func
         return FA_RUNTIME_ERR_TRAP;
     }
 
-    fa_JobValue* args = NULL;
-    fa_JobValue* results = NULL;
-    if (param_count > 0) {
-        args = (fa_JobValue*)calloc(param_count, sizeof(fa_JobValue));
-        if (!args) {
+    /* Typical signatures use a small C-stack buffer; only wide ones allocate. */
+    fa_JobValue inline_values[8];
+    fa_JobValue* heap_values = NULL;
+    fa_JobValue* values = inline_values;
+    const size_t value_count = (size_t)param_count + result_count;
+    if (value_count > sizeof(inline_values) / sizeof(inline_values[0])) {
+        heap_values = (fa_JobValue*)calloc(value_count, sizeof(fa_JobValue));
+        if (!heap_values) {
             return FA_RUNTIME_ERR_OUT_OF_MEMORY;
         }
+        values = heap_values;
+    } else {
+        memset(inline_values, 0, sizeof(inline_values));
     }
-    if (result_count > 0) {
-        results = (fa_JobValue*)calloc(result_count, sizeof(fa_JobValue));
-        if (!results) {
-            free(args);
-            return FA_RUNTIME_ERR_OUT_OF_MEMORY;
-        }
-    }
+    fa_JobValue* args = param_count ? values : NULL;
+    fa_JobValue* results = result_count ? values + param_count : NULL;
 
     for (uint32_t i = 0; i < param_count; ++i) {
         const uint32_t type_index = param_count - 1U - i;
-        if (!fa_JobStack_pop(&job->stack, &args[type_index])) {
-            free(args);
-            free(results);
-            return FA_RUNTIME_ERR_TRAP;
-        }
-        if (sig->param_types[type_index] > UINT8_MAX ||
+        if (!fa_JobStack_pop(&job->stack, &args[type_index]) ||
+            sig->param_types[type_index] > UINT8_MAX ||
             !runtime_job_value_matches_valtype(&args[type_index], (uint8_t)sig->param_types[type_index])) {
-            free(args);
-            free(results);
+            free(heap_values);
             return FA_RUNTIME_ERR_TRAP;
         }
     }
@@ -2960,29 +2938,16 @@ static int runtime_call_imported(fa_Runtime* runtime, fa_Job* job, uint32_t func
     call.import_name = func->import_name;
 
     int status = binding->function(runtime, &call, binding->user_data);
-    if (status != FA_RUNTIME_OK) {
-        free(args);
-        free(results);
-        return status;
-    }
-
-    for (uint32_t i = 0; i < result_count; ++i) {
+    for (uint32_t i = 0; status == FA_RUNTIME_OK && i < result_count; ++i) {
         if (sig->result_types[i] > UINT8_MAX ||
             !runtime_job_value_matches_valtype(&results[i], (uint8_t)sig->result_types[i])) {
-            free(args);
-            free(results);
-            return FA_RUNTIME_ERR_TRAP;
-        }
-        if (!fa_JobStack_push(&job->stack, &results[i])) {
-            free(args);
-            free(results);
-            return FA_RUNTIME_ERR_OUT_OF_MEMORY;
+            status = FA_RUNTIME_ERR_TRAP;
+        } else if (!fa_JobStack_push(&job->stack, &results[i])) {
+            status = FA_RUNTIME_ERR_OUT_OF_MEMORY;
         }
     }
-
-    free(args);
-    free(results);
-    return FA_RUNTIME_OK;
+    free(heap_values);
+    return status;
 }
 
 static int runtime_push_frame(fa_Runtime* runtime,
@@ -3004,78 +2969,76 @@ static int runtime_push_frame(fa_Runtime* runtime,
         return FA_RUNTIME_ERR_CALL_DEPTH_EXCEEDED;
     }
 
-    uint8_t* body = wasm_load_function_body(runtime->module, function_index);
-    if (!body) {
-        return FA_RUNTIME_ERR_STREAM;
+    fa_RuntimeFunctionCode* code = NULL;
+    int status = runtime_load_function_code(runtime, function_index, &code);
+    if (status != FA_RUNTIME_OK) {
+        return status;
     }
-
     fa_RuntimeCallFrame* frame = &frames[*depth];
-    memset(frame, 0, sizeof(*frame));
+    code->active_frames++;
     frame->func_index = function_index;
-    frame->body = body;
-    frame->body_size = runtime->module->functions[function_index].body_size;
+    frame->code = code;
+    frame->body = code->body;
+    frame->body_size = code->body_size;
+    frame->code_start = code->code_start;
+    frame->pc = code->code_start;
+    frame->control_depth = 0;
+    frame->locals_count = code->locals_count;
 
-    int status = runtime_parse_locals(runtime, frame);
-    if (status != FA_RUNTIME_OK) {
-        runtime_free_frame_resources(frame);
-        return status;
-    }
-
-    const WasmFunctionType* type = NULL;
-    if (runtime->module) {
-        const uint32_t type_index = runtime->module->functions[function_index].type_index;
-        if (type_index >= runtime->module->num_types) {
-            runtime_free_frame_resources(frame);
-            return FA_RUNTIME_ERR_INVALID_ARGUMENT;
+    /* Reserve the label stack first: it marks the slot as holding buffers. */
+    status = runtime_control_reserve(frame, 1U);
+    if (status == FA_RUNTIME_OK && code->locals_count > frame->locals_capacity) {
+        fa_JobValue* locals = (uint64_t)code->locals_count > SIZE_MAX / sizeof(*locals) ? NULL :
+            (fa_JobValue*)malloc((size_t)code->locals_count * sizeof(*locals));
+        if (locals) {
+            free(frame->locals);
+            frame->locals = locals;
+            frame->locals_capacity = code->locals_count;
+        } else {
+            status = FA_RUNTIME_ERR_OUT_OF_MEMORY;
         }
-        type = &runtime->module->types[type_index];
-        if (type->num_params > 0) {
-            if (!type->param_types || frame->locals_count < type->num_params) {
-                runtime_free_frame_resources(frame);
-                return FA_RUNTIME_ERR_TRAP;
-            }
-            if (job->stack.size >= type->num_params) {
-                for (uint32_t i = 0; i < type->num_params; ++i) {
-                    const uint32_t param_index = type->num_params - 1U - i;
-                    fa_JobValue arg_value;
-                    if (!fa_JobStack_pop(&job->stack, &arg_value) ||
-                        type->param_types[param_index] > UINT8_MAX ||
-                        !runtime_job_value_matches_valtype(&arg_value, (uint8_t)type->param_types[param_index])) {
-                        runtime_free_frame_resources(frame);
-                        return FA_RUNTIME_ERR_TRAP;
-                    }
-                    frame->locals[param_index] = arg_value;
+    }
+    const WasmFunctionType* type = code->type;
+    if (status == FA_RUNTIME_OK) {
+        if (job->stack.size >= type->num_params) {
+            for (uint32_t i = type->num_params; status == FA_RUNTIME_OK && i > 0; --i) {
+                fa_JobValue* local = &frame->locals[i - 1U];
+                if (!fa_JobStack_pop(&job->stack, local) || type->param_types[i - 1U] > UINT8_MAX ||
+                    !runtime_job_value_matches_valtype(local, (uint8_t)type->param_types[i - 1U])) {
+                    status = FA_RUNTIME_ERR_TRAP;
                 }
-            } else if (*depth != 0) {
-                runtime_free_frame_resources(frame);
-                return FA_RUNTIME_ERR_TRAP;
             }
-        }
-        for (uint32_t i = 0; i < type->num_results; ++i) {
-            fa_JobValue dummy;
-            if (runtime_init_value_from_valtype(&dummy, type->result_types[i]) != FA_RUNTIME_OK) {
-                runtime_free_frame_resources(frame);
-                return FA_RUNTIME_ERR_UNSUPPORTED;
+        } else if (*depth != 0) {
+            status = FA_RUNTIME_ERR_TRAP;
+        } else {
+            /* Host entry without arguments runs with zeroed parameters. */
+            for (uint32_t i = 0; status == FA_RUNTIME_OK && i < type->num_params; ++i) {
+                status = runtime_init_value_from_valtype(&frame->locals[i], type->param_types[i]);
             }
         }
     }
-
-    status = runtime_control_push(frame,
-                                  FA_CONTROL_BLOCK,
-                                  frame->code_start,
-                                  0,
-                                  frame->body_size,
-                                  NULL,
-                                  0,
-                                  type ? type->result_types : NULL,
-                                  type ? type->num_results : 0,
-                                  false,
-                                  /* Arguments are gone, but operands belonging
-                                   * to the caller may remain below this call. */
-                                  job->stack.size);
+    if (status == FA_RUNTIME_OK && code->locals_count > type->num_params) {
+        status = runtime_parse_locals(code->body, code->body_size, type->num_params, frame->locals, NULL, NULL);
+    }
     if (status != FA_RUNTIME_OK) {
-        runtime_free_frame_resources(frame);
+        runtime_release_frame(runtime, frame);
         return status;
+    }
+
+    fa_RuntimeBlock function_block;
+    memset(&function_block, 0, sizeof(function_block));
+    function_block.result_types = type->result_types;
+    function_block.result_count = type->num_results;
+    function_block.body_pc = code->code_start;
+    function_block.end_pc = code->body_size;
+    /* Arguments are gone, but operands belonging to the caller may remain
+     * below this call: record that height for result unwinding. */
+    fa_frame_control_push(frame, &function_block, FA_CONTROL_BLOCK, job->stack.size);
+
+    /* Recursion and repeated helper calls are as hot as loop back-edges. */
+    const fa_JitProgramCacheEntry* entry = runtime_jit_cache_entry(runtime, function_index);
+    if (entry && entry->count > 0) {
+        runtime->jit_stats.hot_loop_hits++;
     }
 
     *depth += 1;
@@ -3106,12 +3069,11 @@ static int runtime_call_function(fa_Runtime* runtime,
     return runtime_push_frame(runtime, frames, depth, job, function_index);
 }
 
-static void runtime_pop_frame(fa_RuntimeCallFrame* frames, uint32_t* depth) {
-    if (!frames || !depth || *depth == 0) {
+static void runtime_pop_frame(fa_Runtime* runtime, fa_RuntimeCallFrame* frames, uint32_t* depth) {
+    if (!runtime || !frames || !depth || *depth == 0) {
         return;
     }
-    fa_RuntimeCallFrame* frame = &frames[*depth - 1];
-    runtime_free_frame_resources(frame);
+    runtime_release_frame(runtime, &frames[*depth - 1]);
     *depth -= 1;
 }
 
@@ -3159,6 +3121,7 @@ fa_Runtime* fa_Runtime_init(void) {
     runtime->jit_cache_bytes = 0;
     runtime->jit_cache_eviction_cursor = 0;
     runtime->jit_cache_prescanned = false;
+    runtime->function_code_budget = (size_t)FA_RUNTIME_CODE_CACHE_BYTES;
     runtime->function_traps = NULL;
     runtime->function_trap_count = 0;
     if (!runtime->jobs) {
@@ -3248,6 +3211,12 @@ int fa_Runtime_attachModule(fa_Runtime* runtime, WasmModule* module) {
             return FA_RUNTIME_ERR_OUT_OF_MEMORY;
         }
         runtime->function_trap_count = module->num_functions;
+        runtime->function_code = (fa_RuntimeFunctionCode**)calloc(module->num_functions, sizeof(*runtime->function_code));
+        if (!runtime->function_code) {
+            fa_Runtime_detachModule(runtime);
+            return FA_RUNTIME_ERR_OUT_OF_MEMORY;
+        }
+        runtime->function_code_count = module->num_functions;
     }
     status = runtime_jit_cache_init(runtime);
     if (status != FA_RUNTIME_OK) {
@@ -3270,6 +3239,7 @@ void fa_Runtime_detachModule(fa_Runtime* runtime) {
     runtime_tables_reset(runtime);
     runtime_memory_reset(runtime);
     runtime_jit_cache_clear(runtime);
+    runtime_function_code_clear(runtime);
     runtime_traps_reset(runtime);
     runtime->module = NULL;
     runtime->active_locals = NULL;
@@ -3823,6 +3793,270 @@ bool fa_Runtime_deserializeMemory(fa_Runtime* runtime,
     return true;
 }
 
+/* References persist as u32 funcref carriers (0 null, function index + 1).
+ * Everything else a reference can hold is meaningful only in this process. */
+static bool runtime_spill_encode_ref(const WasmModule* module, uint8_t valtype, fa_ptr ref_value, uint32_t* out) {
+    *out = 0;
+    if (ref_value == 0) {
+        return true;
+    }
+    uint32_t function_index = 0;
+    if (valtype != VALTYPE_FUNCREF ||
+        runtime_decode_funcref_index(module, ref_value, &function_index) != FA_RUNTIME_OK) {
+        return false;
+    }
+    *out = function_index + 1U;
+    return true;
+}
+
+static bool runtime_spill_decode_ref(const WasmModule* module, uint8_t valtype, uint32_t encoded, fa_ptr* out) {
+    uint32_t function_index = 0;
+    *out = (fa_ptr)encoded;
+    return encoded == 0 || (valtype == VALTYPE_FUNCREF &&
+        runtime_decode_funcref_index(module, *out, &function_index) == FA_RUNTIME_OK);
+}
+
+size_t fa_Runtime_serializedTableSize(const fa_Runtime* runtime, uint32_t table_index) {
+    if (!runtime || !runtime->module || !runtime->tables || table_index >= runtime->tables_count) {
+        return 0;
+    }
+    const size_t overhead = (size_t)FA_SPILL_HEADER_BYTES + (size_t)FA_SPILL_TABLE_BODY_HEADER_BYTES;
+    const uint32_t count = runtime->tables[table_index].size;
+    if (count > (SIZE_MAX - overhead) / sizeof(uint32_t)) {
+        return 0;
+    }
+    return overhead + (size_t)count * sizeof(uint32_t);
+}
+
+bool fa_Runtime_serializeTable(const fa_Runtime* runtime,
+                               uint32_t table_index,
+                               uint8_t* out,
+                               size_t capacity,
+                               size_t* written_out) {
+    if (written_out) {
+        *written_out = 0;
+    }
+    const size_t needed = fa_Runtime_serializedTableSize(runtime, table_index);
+    if (needed == 0 || !out || capacity < needed) {
+        return false;
+    }
+    const fa_RuntimeTable* table = &runtime->tables[table_index];
+    if (table->size > 0 && !table->data) {
+        return false;
+    }
+    if (fa_spill_write_header(out, capacity, (uint16_t)FA_SPILL_KIND_TABLE,
+                              (uint64_t)(needed - FA_SPILL_HEADER_BYTES)) != FA_SPILL_HEADER_BYTES) {
+        return false;
+    }
+    uint8_t* body = out + FA_SPILL_HEADER_BYTES;
+    memset(body, 0, FA_SPILL_TABLE_BODY_HEADER_BYTES);
+    body[0] = table->elem_type;
+    body[1] = table->has_max ? 1U : 0U;
+    fa_spill_put_u32(body + 4, table->size);
+    fa_spill_put_u32(body + 8, table->has_max ? table->max_size : 0U);
+    body += FA_SPILL_TABLE_BODY_HEADER_BYTES;
+    for (uint32_t i = 0; i < table->size; ++i) {
+        uint32_t encoded = 0;
+        if (!runtime_spill_encode_ref(runtime->module, table->elem_type, table->data[i], &encoded)) {
+            return false;
+        }
+        fa_spill_put_u32(body + (size_t)i * sizeof(uint32_t), encoded);
+    }
+    if (written_out) {
+        *written_out = needed;
+    }
+    return true;
+}
+
+bool fa_Runtime_deserializeTable(fa_Runtime* runtime,
+                                 uint32_t table_index,
+                                 const uint8_t* buffer,
+                                 size_t size) {
+    if (!runtime || !runtime->module || !runtime->module->tables || !runtime->tables ||
+        table_index >= runtime->tables_count || table_index >= runtime->module->num_tables) {
+        return false;
+    }
+    uint16_t kind = 0;
+    uint64_t payload = 0;
+    if (!fa_spill_read_header(buffer, size, &kind, &payload) ||
+        kind != (uint16_t)FA_SPILL_KIND_TABLE || payload < FA_SPILL_TABLE_BODY_HEADER_BYTES) {
+        return false;
+    }
+    fa_RuntimeTable* table = &runtime->tables[table_index];
+    const uint8_t* body = buffer + FA_SPILL_HEADER_BYTES;
+    const uint32_t count = fa_spill_get_u32(body + 4);
+    if (table->is_host || (table->data && !table->owns_data) ||
+        body[0] != table->elem_type || body[1] != (table->has_max ? 1U : 0U) ||
+        fa_spill_get_u32(body + 8) != (table->has_max ? table->max_size : 0U) ||
+        (table->has_max && count > table->max_size) ||
+        count < runtime->module->tables[table_index].initial_size ||
+        payload - FA_SPILL_TABLE_BODY_HEADER_BYTES != (uint64_t)count * sizeof(uint32_t)) {
+        return false;
+    }
+    body += FA_SPILL_TABLE_BODY_HEADER_BYTES;
+    fa_ptr* data = NULL;
+    if (count > 0) {
+        data = (fa_ptr*)calloc(count, sizeof(fa_ptr));
+        if (!data) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!runtime_spill_decode_ref(runtime->module, table->elem_type,
+                                      fa_spill_get_u32(body + (size_t)i * sizeof(uint32_t)), &data[i])) {
+            free(data);
+            return false;
+        }
+    }
+    free(table->data);
+    table->data = data;
+    table->size = count;
+    table->owns_data = true;
+    return true;
+}
+
+size_t fa_Runtime_serializedGlobalsSize(const fa_Runtime* runtime) {
+    if (!runtime || !runtime->module || !runtime->module->globals || !runtime->globals ||
+        runtime->globals_count == 0 || runtime->globals_count != runtime->module->num_globals) {
+        return 0;
+    }
+    const size_t overhead = (size_t)FA_SPILL_HEADER_BYTES + (size_t)FA_SPILL_GLOBALS_BODY_HEADER_BYTES;
+    if (runtime->globals_count > (SIZE_MAX - overhead) / FA_SPILL_GLOBAL_RECORD_BYTES) {
+        return 0;
+    }
+    return overhead + (size_t)runtime->globals_count * FA_SPILL_GLOBAL_RECORD_BYTES;
+}
+
+static bool runtime_spill_put_global(const WasmModule* module, uint8_t valtype, const fa_JobValue* value, uint8_t* out) {
+    uint32_t bits32 = 0;
+    uint64_t bits64 = 0;
+    switch (valtype) {
+        case VALTYPE_I32:
+            fa_spill_put_u32(out, value->payload.u32_value);
+            return true;
+        case VALTYPE_I64:
+            fa_spill_put_u64(out, value->payload.u64_value);
+            return true;
+        case VALTYPE_F32:
+            memcpy(&bits32, &value->payload.f32_value, sizeof(bits32));
+            fa_spill_put_u32(out, bits32);
+            return true;
+        case VALTYPE_F64:
+            memcpy(&bits64, &value->payload.f64_value, sizeof(bits64));
+            fa_spill_put_u64(out, bits64);
+            return true;
+        case VALTYPE_V128:
+            fa_spill_put_u64(out, value->payload.v128_value.low);
+            fa_spill_put_u64(out + 8, value->payload.v128_value.high);
+            return true;
+        case VALTYPE_FUNCREF:
+        case VALTYPE_EXTERNREF:
+            if (!runtime_spill_encode_ref(module, valtype, value->payload.ref_value, &bits32)) {
+                return false;
+            }
+            fa_spill_put_u32(out, bits32);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool runtime_spill_get_global(const WasmModule* module, uint8_t valtype, const uint8_t* in, fa_JobValue* out) {
+    if (runtime_init_value_from_valtype(out, valtype) != FA_RUNTIME_OK) {
+        return false;
+    }
+    const uint32_t bits32 = fa_spill_get_u32(in);
+    const uint64_t bits64 = fa_spill_get_u64(in);
+    switch (valtype) {
+        case VALTYPE_I32:
+            out->payload.u32_value = bits32;
+            return true;
+        case VALTYPE_I64:
+            out->payload.u64_value = bits64;
+            return true;
+        case VALTYPE_F32:
+            memcpy(&out->payload.f32_value, &bits32, sizeof(bits32));
+            return true;
+        case VALTYPE_F64:
+            memcpy(&out->payload.f64_value, &bits64, sizeof(bits64));
+            return true;
+        case VALTYPE_V128:
+            out->payload.v128_value.low = bits64;
+            out->payload.v128_value.high = fa_spill_get_u64(in + 8);
+            return true;
+        default:
+            return runtime_spill_decode_ref(module, valtype, bits32, &out->payload.ref_value);
+    }
+}
+
+bool fa_Runtime_serializeGlobals(const fa_Runtime* runtime,
+                                 uint8_t* out,
+                                 size_t capacity,
+                                 size_t* written_out) {
+    if (written_out) {
+        *written_out = 0;
+    }
+    const size_t needed = fa_Runtime_serializedGlobalsSize(runtime);
+    if (needed == 0 || !out || capacity < needed ||
+        fa_spill_write_header(out, capacity, (uint16_t)FA_SPILL_KIND_GLOBALS,
+                              (uint64_t)(needed - FA_SPILL_HEADER_BYTES)) != FA_SPILL_HEADER_BYTES) {
+        return false;
+    }
+    uint8_t* record = out + FA_SPILL_HEADER_BYTES;
+    memset(record, 0, needed - FA_SPILL_HEADER_BYTES);
+    fa_spill_put_u32(record, runtime->globals_count);
+    record += FA_SPILL_GLOBALS_BODY_HEADER_BYTES;
+    for (uint32_t i = 0; i < runtime->globals_count; ++i, record += FA_SPILL_GLOBAL_RECORD_BYTES) {
+        const WasmGlobal* global = &runtime->module->globals[i];
+        record[0] = global->valtype;
+        record[1] = global->is_mutable ? 1U : 0U;
+        if (global->is_mutable &&
+            (!runtime_job_value_matches_valtype(&runtime->globals[i], global->valtype) ||
+             !runtime_spill_put_global(runtime->module, global->valtype, &runtime->globals[i], record + 8))) {
+            return false;
+        }
+    }
+    if (written_out) {
+        *written_out = needed;
+    }
+    return true;
+}
+
+bool fa_Runtime_deserializeGlobals(fa_Runtime* runtime,
+                                   const uint8_t* buffer,
+                                   size_t size) {
+    const size_t expected = fa_Runtime_serializedGlobalsSize(runtime);
+    uint16_t kind = 0;
+    uint64_t payload = 0;
+    if (expected == 0 || !fa_spill_read_header(buffer, size, &kind, &payload) ||
+        kind != (uint16_t)FA_SPILL_KIND_GLOBALS || payload != (uint64_t)(expected - FA_SPILL_HEADER_BYTES) ||
+        fa_spill_get_u32(buffer + FA_SPILL_HEADER_BYTES) != runtime->globals_count) {
+        return false;
+    }
+    const uint8_t* records = buffer + FA_SPILL_HEADER_BYTES + FA_SPILL_GLOBALS_BODY_HEADER_BYTES;
+    /* First pass validates every record, second pass commits. */
+    for (int commit = 0; commit < 2; ++commit) {
+        const uint8_t* record = records;
+        for (uint32_t i = 0; i < runtime->globals_count; ++i, record += FA_SPILL_GLOBAL_RECORD_BYTES) {
+            const WasmGlobal* global = &runtime->module->globals[i];
+            if (record[0] != global->valtype || record[1] != (global->is_mutable ? 1U : 0U)) {
+                return false;
+            }
+            fa_JobValue value;
+            if (!global->is_mutable) {
+                continue;
+            }
+            if (!runtime_spill_get_global(runtime->module, global->valtype, record + 8, &value)) {
+                return false;
+            }
+            if (commit) {
+                runtime->globals[i] = value;
+            }
+        }
+    }
+    return true;
+}
+
 typedef enum {
     FA_CTRL_NONE = 0,
     FA_CTRL_BLOCK,
@@ -3845,9 +4079,9 @@ typedef struct {
     bool request_end;
     fa_RuntimeControlOp control_op;
     uint32_t label_index;
-    uint32_t* br_table_labels;
-    uint32_t br_table_count;
-    uint32_t br_table_default;
+    /* br_table labels stay in the validated body; no copy is allocated. */
+    fa_SequenceBranchTable br_table;
+    fa_RuntimeBlock block;
 } fa_RuntimeInstructionContext;
 
 static int runtime_decode_instruction(const uint8_t* body,
@@ -3866,41 +4100,18 @@ static int runtime_decode_instruction(const uint8_t* body,
         case 0x02: /* block */
         case 0x03: /* loop */
         {
-            int64_t block_type = 0;
-            int status = runtime_read_sleb128(body, body_size, &frame->pc, &block_type);
+            int status = runtime_resolve_block(runtime, frame, frame->pc - 1U, &ctx->block);
             if (status != FA_RUNTIME_OK) {
                 return status;
             }
-            fa_RuntimeBlockSignature sig;
-            status = runtime_decode_block_signature(runtime, block_type, &sig);
+            const fa_RuntimeBlock* block = &ctx->block;
+            status = runtime_stack_check_types_u32(&job->stack, block->param_types, block->param_count);
             if (status != FA_RUNTIME_OK) {
                 return status;
             }
-            uint32_t else_pc = 0;
-            uint32_t end_pc = 0;
-            status = runtime_scan_block(body, body_size, runtime, frame->pc, &else_pc, &end_pc);
-            if (status != FA_RUNTIME_OK) {
-                return status;
-            }
-            status = runtime_stack_check_types_u32(&job->stack, sig.param_types, sig.param_count);
-            if (status != FA_RUNTIME_OK) {
-                return status;
-            }
-            if (job->stack.size < sig.param_count) {
-                return FA_RUNTIME_ERR_TRAP;
-            }
-            const fa_RuntimeControlType type = opcode == 0x03 ? FA_CONTROL_LOOP : FA_CONTROL_BLOCK;
-            status = runtime_control_push(frame,
-                                          type,
-                                          frame->pc,
-                                          0,
-                                          end_pc,
-                                          sig.param_types,
-                                          sig.param_count,
-                                          sig.result_types,
-                                          sig.result_count,
-                                          false,
-                                          job->stack.size - sig.param_count);
+            status = runtime_control_push(frame, block,
+                                          opcode == 0x03 ? FA_CONTROL_LOOP : FA_CONTROL_BLOCK,
+                                          job->stack.size - block->param_count);
             if (status != FA_RUNTIME_OK) {
                 return status;
             }
@@ -3909,36 +4120,15 @@ static int runtime_decode_instruction(const uint8_t* body,
         }
         case 0x04: /* if */
         {
-            int64_t block_type = 0;
-            int status = runtime_read_sleb128(body, body_size, &frame->pc, &block_type);
+            int status = runtime_resolve_block(runtime, frame, frame->pc - 1U, &ctx->block);
             if (status != FA_RUNTIME_OK) {
                 return status;
             }
-            fa_RuntimeBlockSignature sig;
-            status = runtime_decode_block_signature(runtime, block_type, &sig);
-            if (status != FA_RUNTIME_OK) {
-                return status;
-            }
-            uint32_t else_pc = 0;
-            uint32_t end_pc = 0;
-            status = runtime_scan_block(body, body_size, runtime, frame->pc, &else_pc, &end_pc);
-            if (status != FA_RUNTIME_OK) {
-                return status;
-            }
-            if (sig.result_count > 0 && else_pc == 0) {
+            if (ctx->block.result_count > 0 && ctx->block.else_pc == 0) {
                 return FA_RUNTIME_ERR_UNSUPPORTED;
             }
-            status = runtime_control_push(frame,
-                                          FA_CONTROL_IF,
-                                          frame->pc,
-                                          else_pc,
-                                          end_pc,
-                                          sig.param_types,
-                                          sig.param_count,
-                                          sig.result_types,
-                                          sig.result_count,
-                                          false,
-                                          job->stack.size);
+            /* The final height is known after the condition is consumed. */
+            status = runtime_control_push(frame, &ctx->block, FA_CONTROL_IF, job->stack.size);
             if (status != FA_RUNTIME_OK) {
                 return status;
             }
@@ -3973,45 +4163,19 @@ static int runtime_decode_instruction(const uint8_t* body,
             if (label_count > UINT32_MAX) {
                 return FA_RUNTIME_ERR_UNSUPPORTED;
             }
-            if (label_count > 0) {
-                ctx->br_table_labels = (uint32_t*)calloc((size_t)label_count, sizeof(uint32_t));
-                if (!ctx->br_table_labels) {
-                    return FA_RUNTIME_ERR_OUT_OF_MEMORY;
-                }
-            }
-            ctx->br_table_count = (uint32_t)label_count;
-            for (uint64_t i = 0; i < label_count; ++i) {
+            ctx->br_table.labels_pc = frame->pc;
+            ctx->br_table.count = (uint32_t)label_count;
+            /* Validate every label, default included, before execution. */
+            for (uint64_t i = 0; i <= label_count; ++i) {
                 uint64_t label = 0;
                 status = runtime_read_uleb128(body, body_size, &frame->pc, &label);
                 if (status != FA_RUNTIME_OK) {
-                    free(ctx->br_table_labels);
-                    ctx->br_table_labels = NULL;
-                    ctx->br_table_count = 0;
                     return status;
                 }
                 if (label > UINT32_MAX) {
-                    free(ctx->br_table_labels);
-                    ctx->br_table_labels = NULL;
-                    ctx->br_table_count = 0;
                     return FA_RUNTIME_ERR_UNSUPPORTED;
                 }
-                ctx->br_table_labels[i] = (uint32_t)label;
             }
-            uint64_t default_label = 0;
-            status = runtime_read_uleb128(body, body_size, &frame->pc, &default_label);
-            if (status != FA_RUNTIME_OK) {
-                free(ctx->br_table_labels);
-                ctx->br_table_labels = NULL;
-                ctx->br_table_count = 0;
-                return status;
-            }
-            if (default_label > UINT32_MAX) {
-                free(ctx->br_table_labels);
-                ctx->br_table_labels = NULL;
-                ctx->br_table_count = 0;
-                return FA_RUNTIME_ERR_UNSUPPORTED;
-            }
-            ctx->br_table_default = (uint32_t)default_label;
             ctx->control_op = FA_CTRL_BR_TABLE;
             return FA_RUNTIME_OK;
         }
@@ -4530,110 +4694,143 @@ static int runtime_decode_instruction(const uint8_t* body,
     }
 }
 
-static void runtime_instruction_context_free(fa_RuntimeInstructionContext* ctx) {
-    if (!ctx) {
-        return;
+/* Bind a decoded instruction to its prepared record so later traversals skip
+ * decoding. Only static operands enter the cache: no frame state, no resource
+ * pointers. Records left unbound keep using the common decoder. */
+static void runtime_bind_prepared(const fa_RuntimeInstructionContext* ctx,
+                                  const fa_Job* job,
+                                  fa_JitPreparedOp* prepared,
+                                  uint32_t opcode_pc,
+                                  uint32_t next_pc) {
+    size_t bytes = 0;
+    if (ctx->control_op == FA_CTRL_NONE) {
+        if (job->reg_count > sizeof(prepared->arg_sizes)) {
+            return;
+        }
+        for (size_t i = 0; i < job->reg_count; ++i) {
+            bytes += job->reg_window[i].size;
+        }
+        if (bytes > sizeof(prepared->immediate)) {
+            return;
+        }
+        bytes = 0;
+        for (size_t i = 0; i < job->reg_count; ++i) {
+            const fa_JobDataFlow* arg = &job->reg_window[i];
+            prepared->arg_sizes[i] = arg->size;
+            memcpy(prepared->immediate + bytes, arg->storage, arg->size);
+            bytes += arg->size;
+        }
+        prepared->arg_count = job->reg_count;
+        const uint8_t opcode = prepared->descriptor->id;
+        const bool scalar = (opcode >= 0x20 && opcode <= 0x24) || (opcode >= 0x41 && opcode <= 0x44);
+        prepared->immediate_size = scalar ? (uint8_t)bytes : 0;
+    } else {
+        switch (ctx->control_op) {
+            case FA_CTRL_BLOCK:
+            case FA_CTRL_LOOP:
+            case FA_CTRL_IF:
+            {
+                if (ctx->block.param_count > 0) {
+                    return;
+                }
+                fa_SequenceBlock block;
+                block.result_types = ctx->block.result_types;
+                block.result_count = ctx->block.result_count;
+                block.else_pc = ctx->block.else_pc;
+                block.end_pc = ctx->block.end_pc;
+                memcpy(prepared->immediate, &block, sizeof(block));
+                break;
+            }
+            case FA_CTRL_BR:
+            case FA_CTRL_BR_IF:
+                memcpy(prepared->immediate, &ctx->label_index, sizeof(ctx->label_index));
+                break;
+            case FA_CTRL_BR_TABLE:
+                memcpy(prepared->immediate, &ctx->br_table, sizeof(ctx->br_table));
+                break;
+            case FA_CTRL_UNREACHABLE:
+                return;
+            default:
+                break;
+        }
     }
-    if (ctx->br_table_labels) {
-        free(ctx->br_table_labels);
-        ctx->br_table_labels = NULL;
-    }
-    ctx->br_table_count = 0;
-    ctx->br_table_default = 0;
+    prepared->source_pc = opcode_pc;
+    prepared->next_pc = next_pc;
+    fa_ops_sequence_bind(prepared);
 }
 
 static int runtime_unwind_stack_to(fa_Job* job,
                                    size_t target_height,
-                                   const uint8_t* types,
+                                   const uint32_t* types,
                                    uint32_t type_count) {
     if (!job) {
         return FA_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    if (job->stack.size < target_height) {
+    if (type_count > 0 && !types) {
+        return FA_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (job->stack.size < target_height || job->stack.size - target_height < type_count) {
         return FA_RUNTIME_ERR_TRAP;
     }
-    if (type_count > 0) {
-        if (!types) {
-            return FA_RUNTIME_ERR_INVALID_ARGUMENT;
-        }
-        if (job->stack.size < target_height + type_count) {
-            return FA_RUNTIME_ERR_TRAP;
-        }
+    int status = runtime_stack_check_types_u32(&job->stack, types, type_count);
+    if (status != FA_RUNTIME_OK || job->stack.size - target_height == type_count) {
+        return status;
     }
 
-    fa_JobValue* values = NULL;
-    if (type_count > 0) {
-        values = (fa_JobValue*)calloc(type_count, sizeof(fa_JobValue));
+    fa_JobValue inline_values[8];
+    fa_JobValue* values = inline_values;
+    if (type_count > sizeof(inline_values) / sizeof(inline_values[0])) {
+        values = (fa_JobValue*)malloc((size_t)type_count * sizeof(fa_JobValue));
         if (!values) {
             return FA_RUNTIME_ERR_OUT_OF_MEMORY;
         }
-        for (uint32_t i = 0; i < type_count; ++i) {
-            if (!fa_JobStack_pop(&job->stack, &values[i])) {
-                free(values);
-                return FA_RUNTIME_ERR_TRAP;
-            }
-            const uint32_t type_index = type_count - 1U - i;
-            if (types[type_index] > UINT8_MAX ||
-                !runtime_job_value_matches_valtype(&values[i], (uint8_t)types[type_index])) {
-                free(values);
-                return FA_RUNTIME_ERR_TRAP;
-            }
-        }
+    }
+    for (uint32_t i = 0; i < type_count; ++i) {
+        (void)fa_JobStack_pop(&job->stack, &values[i]);
     }
     while (job->stack.size > target_height) {
-        fa_JobValue discard;
-        if (!fa_JobStack_pop(&job->stack, &discard)) {
-            free(values);
-            return FA_RUNTIME_ERR_TRAP;
+        (void)fa_JobStack_pop(&job->stack, NULL);
+    }
+    for (uint32_t i = type_count; status == FA_RUNTIME_OK && i > 0; --i) {
+        if (!fa_JobStack_push(&job->stack, &values[i - 1U])) {
+            status = FA_RUNTIME_ERR_OUT_OF_MEMORY;
         }
     }
-    if (values) {
-        for (uint32_t i = type_count; i > 0; --i) {
-            if (!fa_JobStack_push(&job->stack, &values[i - 1U])) {
-                free(values);
-                return FA_RUNTIME_ERR_OUT_OF_MEMORY;
-            }
-        }
+    if (values != inline_values) {
         free(values);
     }
-    return FA_RUNTIME_OK;
+    return status;
 }
 
 static int runtime_branch_to_label(fa_Runtime* runtime, fa_RuntimeCallFrame* frame, fa_Job* job, uint32_t label_index) {
     if (!frame || !job) {
         return FA_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    fa_RuntimeControlFrame* target = runtime_control_peek(frame, label_index);
+    const fa_RuntimeControlFrame* target = runtime_control_peek(frame, label_index);
     if (!target) {
         return FA_RUNTIME_ERR_TRAP;
     }
-    const fa_RuntimeControlFrame target_copy = *target;
-    if (!target_copy.preserve_stack) {
-        size_t unwind_height = target_copy.stack_height;
-        const uint8_t* types = target_copy.result_types;
-        uint32_t type_count = target_copy.result_count;
-        if (target_copy.type == FA_CONTROL_LOOP && target_copy.param_count > 0) {
-            types = target_copy.param_types;
-            type_count = target_copy.param_count;
-        }
-        int status = runtime_unwind_stack_to(job, unwind_height, types, type_count);
-        if (status != FA_RUNTIME_OK) {
-            return status;
-        }
+    const uint32_t* types = NULL;
+    uint32_t type_count = 0;
+    fa_frame_label_types(target, &types, &type_count);
+    int status = runtime_unwind_stack_to(job, target->stack_height, types, type_count);
+    if (status != FA_RUNTIME_OK) {
+        return status;
     }
-    if (target_copy.type == FA_CONTROL_LOOP && runtime) {
-        runtime->jit_stats.hot_loop_hits++;
-        if (runtime->jit_stats.hot_loop_hits == runtime->jit_context.config.min_hot_loop_hits) {
-            fa_jit_context_update(&runtime->jit_context, &runtime->jit_stats);
-            runtime_jit_maybe_prepare(runtime, frame);
+    const uint32_t target_index = frame->control_depth - 1U - label_index;
+    if (target->type == FA_CONTROL_LOOP) {
+        frame->pc = target->start_pc;
+        frame->control_depth = target_index + 1U;
+        if (runtime) {
+            runtime->jit_stats.hot_loop_hits++;
+            if (runtime->jit_stats.hot_loop_hits == runtime->jit_context.config.min_hot_loop_hits) {
+                fa_jit_context_update(&runtime->jit_context, &runtime->jit_stats);
+                runtime_jit_maybe_prepare(runtime, frame);
+            }
         }
-    }
-    if (target_copy.type == FA_CONTROL_LOOP) {
-        frame->pc = target_copy.start_pc;
-        runtime_control_pop_to(frame, label_index, true);
     } else {
-        frame->pc = target_copy.end_pc;
-        runtime_control_pop_to(frame, label_index, false);
+        frame->pc = target->end_pc;
+        frame->control_depth = target_index;
     }
     return FA_RUNTIME_OK;
 }
@@ -4668,7 +4865,7 @@ static int runtime_execute_control_op(fa_Runtime* runtime,
             }
             entry->stack_height = job->stack.size;
             if (entry->param_count > 0) {
-                int status = runtime_stack_check_types_u8(&job->stack, entry->param_types, entry->param_count);
+                int status = runtime_stack_check_types_u32(&job->stack, entry->param_types, entry->param_count);
                 if (status != FA_RUNTIME_OK) {
                     return status;
                 }
@@ -4696,16 +4893,14 @@ static int runtime_execute_control_op(fa_Runtime* runtime,
             if (!entry) {
                 return FA_RUNTIME_OK;
             }
-            if (!entry->preserve_stack) {
-                int status = runtime_unwind_stack_to(job,
-                                                     entry->stack_height,
-                                                     entry->result_types,
-                                                     entry->result_count);
-                if (status != FA_RUNTIME_OK) {
-                    return status;
-                }
+            int status = runtime_unwind_stack_to(job,
+                                                 entry->stack_height,
+                                                 entry->result_types,
+                                                 entry->result_count);
+            if (status != FA_RUNTIME_OK) {
+                return status;
             }
-            runtime_control_pop_one(frame);
+            frame->control_depth--;
             return FA_RUNTIME_OK;
         }
         case 0x0C: /* br */
@@ -4731,11 +4926,16 @@ static int runtime_execute_control_op(fa_Runtime* runtime,
             if (!runtime_job_value_to_u64(&index_value, &index)) {
                 return FA_RUNTIME_ERR_TRAP;
             }
-            uint32_t label = ctx->br_table_default;
-            if (index < ctx->br_table_count) {
-                label = ctx->br_table_labels[index];
+            uint32_t cursor = ctx->br_table.labels_pc;
+            uint64_t label = 0;
+            const uint64_t selected = index < ctx->br_table.count ? index : ctx->br_table.count;
+            for (uint64_t i = 0; i <= selected; ++i) {
+                int status = runtime_read_uleb128(frame->body, frame->body_size, &cursor, &label);
+                if (status != FA_RUNTIME_OK) {
+                    return status;
+                }
             }
-            return runtime_branch_to_label(runtime, frame, job, label);
+            return runtime_branch_to_label(runtime, frame, job, (uint32_t)label);
         }
         case 0x0F: /* return */
         {
@@ -4818,133 +5018,105 @@ static int runtime_execute_job_internal(fa_Runtime* runtime,
         return status;
     }
 
+    const bool microcode = fa_ops_microcode_enabled();
     while (status == FA_RUNTIME_OK && depth > 0) {
         fa_RuntimeCallFrame* frame = &frames[depth - 1];
         if (frame->pc >= frame->body_size) {
-            runtime_pop_frame(frames, &depth);
+            runtime_pop_frame(runtime, frames, &depth);
             continue;
         }
         runtime->active_locals = frame->locals;
         runtime->active_locals_count = frame->locals_count;
 
-        if (runtime->jit_context.config.execute_sequences &&
-            runtime->jit_context.decision.tier == FA_JIT_TIER_MICROCODE &&
-            fa_ops_microcode_enabled()) {
-            fa_JitProgramCacheEntry* entry = runtime_jit_cache_entry(runtime, frame->func_index);
-            if (entry && entry->ready && entry->pc_to_index) {
-                size_t executed = 0, immediates = 0;
-                const uint64_t old_ops = runtime->jit_stats.executed_ops;
-                status = fa_jit_execute_sequence(&entry->program, entry->pc_to_index,
-                    entry->pc_to_index_len, &frame->pc, FA_JIT_UPDATE_INTERVAL,
-                    runtime, job, &executed, &immediates);
-                runtime->jit_stats.executed_ops += executed;
-                runtime->jit_stats.decoded_ops += executed;
-                runtime->jit_prepared_executions += executed;
-                runtime->jit_bytecode_executions += immediates;
-                runtime->jit_sequence_ops += executed;
-                if (executed) runtime->jit_sequence_executions++;
-                if (old_ops / FA_JIT_UPDATE_INTERVAL != runtime->jit_stats.executed_ops / FA_JIT_UPDATE_INTERVAL)
-                    fa_jit_context_update(&runtime->jit_context, &runtime->jit_stats);
-                if (status != FA_RUNTIME_OK) break;
-                if (executed) continue;
+        fa_JitProgramCacheEntry* entry = runtime_jit_cache_entry(runtime, frame->func_index);
+        if (microcode && entry && entry->ready && entry->pc_to_index &&
+            runtime->jit_context.config.execute_sequences &&
+            runtime->jit_context.decision.tier == FA_JIT_TIER_MICROCODE) {
+            fa_SequenceRun run;
+            run.program = &entry->program;
+            run.pc_to_index = entry->pc_to_index;
+            run.map_size = entry->pc_to_index_len;
+            run.runtime = runtime;
+            run.job = job;
+            run.frame = frame;
+            run.program_epoch = &runtime->jit_program_epoch;
+            run.limit = FA_SEQUENCE_BATCH_OPS;
+            run.pc = frame->pc;
+            const uint64_t old_ops = runtime->jit_stats.executed_ops;
+            status = fa_sequence_run(&run);
+            frame->pc = run.pc;
+            runtime->jit_stats.executed_ops += run.executed;
+            runtime->jit_stats.decoded_ops += run.executed;
+            runtime->jit_stats.hot_loop_hits += run.loop_hits;
+            runtime->jit_prepared_executions += run.executed;
+            runtime->jit_bytecode_executions += run.scalar_immediates;
+            runtime->jit_sequence_ops += run.executed;
+            if (run.executed) {
+                runtime->jit_sequence_executions++;
             }
-        }
-
-        const uint8_t* body = frame->body;
-        uint8_t opcode = body[frame->pc++];
-        uint32_t opcode_pc = frame->pc - 1U;
-
-        /* Bound scalar bytecode and immediate-free numeric instructions need
-         * no control context. Calls, branches, memory and prefixes continue
-         * through the common decoder, preserving all three decode paths. */
-        const bool scalar_immediate = (opcode >= 0x20 && opcode <= 0x24) ||
-                                      (opcode >= 0x41 && opcode <= 0x44);
-        fa_JitPreparedOp* prepared = scalar_immediate ?
-            runtime_jit_lookup_prepared(runtime, frame, opcode_pc) : NULL;
-        const bool bound = prepared && prepared->immediate_size > 0;
-        if (bound || (opcode >= 0x45 && opcode <= 0xC4)) {
-            if (bound) {
-                status = runtime_push_reg_value(job, prepared->immediate, prepared->immediate_size);
-                if (status != FA_RUNTIME_OK) {
-                    break;
-                }
-                frame->pc = prepared->next_pc;
-                runtime->jit_bytecode_executions++;
+            if (old_ops / FA_JIT_UPDATE_INTERVAL != runtime->jit_stats.executed_ops / FA_JIT_UPDATE_INTERVAL) {
+                fa_jit_context_update(&runtime->jit_context, &runtime->jit_stats);
             }
-            status = runtime_jit_record_opcode(runtime, frame, opcode, opcode_pc);
             if (status != FA_RUNTIME_OK) {
                 break;
             }
-            runtime_jit_maybe_prepare(runtime, frame);
-            /* Preparation/eviction may have invalidated the earlier pointer. */
-            prepared = runtime_jit_lookup_prepared(runtime, frame, opcode_pc);
-            if (prepared) {
-                if (!bound) {
-                    prepared->source_pc = opcode_pc;
-                    prepared->next_pc = frame->pc;
-                }
-                status = fa_jit_execute_prepared_op(prepared, runtime, job);
-                runtime->jit_prepared_executions++;
-            } else {
-                status = fa_execute_op(opcode, runtime, job);
+            if (run.exit == FA_SEQUENCE_CALL) {
+                status = runtime_call_function(runtime, frames, &depth, job, run.call_target);
+                continue;
             }
-            continue;
+            if (run.exit == FA_SEQUENCE_RETURN) {
+                runtime_pop_frame(runtime, frames, &depth);
+                continue;
+            }
+            if (run.exit == FA_SEQUENCE_CONTINUE || frame->pc >= frame->body_size) {
+                continue;
+            }
+            /* DISPATCH: the instruction at frame->pc is not bound yet, or
+             * needs a check that only the common decoder performs. */
         }
 
+        const uint8_t* body = frame->body;
+        const uint32_t opcode_pc = frame->pc++;
+        const uint8_t opcode = body[opcode_pc];
+
         fa_RuntimeInstructionContext ctx;
-        status = runtime_decode_instruction(body, frame->body_size, runtime, frame, job, opcode, &ctx);
-        if (status != FA_RUNTIME_OK) {
-            runtime_instruction_context_free(&ctx);
-            break;
+        /* Immediate-free scalar numerics need no decode or control context. */
+        const bool numeric = opcode >= 0x45 && opcode <= 0xC4;
+        if (numeric) {
+            ctx.has_call = false;
+            ctx.request_return = false;
+            ctx.request_end = false;
+            ctx.control_op = FA_CTRL_NONE;
+        } else {
+            status = runtime_decode_instruction(body, frame->body_size, runtime, frame, job, opcode, &ctx);
+            if (status != FA_RUNTIME_OK) {
+                break;
+            }
         }
         status = runtime_jit_record_opcode(runtime, frame, opcode, opcode_pc);
         if (status != FA_RUNTIME_OK) {
-            runtime_instruction_context_free(&ctx);
             break;
         }
-        runtime_jit_maybe_prepare(runtime, frame);
+        fa_JitPreparedOp* prepared = NULL;
+        if (microcode) {
+            runtime_jit_maybe_prepare(runtime, frame);
+            prepared = runtime_jit_lookup_prepared(runtime, frame, opcode_pc);
+            if (prepared && prepared->next_pc == 0) {
+                runtime_bind_prepared(&ctx, job, prepared, opcode_pc, frame->pc);
+            }
+        }
 
         if (ctx.control_op != FA_CTRL_NONE) {
             status = runtime_execute_control_op(runtime, frame, job, &ctx, opcode);
-            runtime_instruction_context_free(&ctx);
             if (status != FA_RUNTIME_OK) {
                 break;
             }
             if (ctx.request_return || ctx.request_end) {
-                runtime_pop_frame(frames, &depth);
-                continue;
+                runtime_pop_frame(runtime, frames, &depth);
             }
             continue;
         }
 
-        const fa_WasmOp* descriptor = fa_get_op(opcode);
-        if (!descriptor || !descriptor->operation) {
-            status = FA_RUNTIME_ERR_UNIMPLEMENTED_OPCODE;
-            runtime_instruction_context_free(&ctx);
-            break;
-        }
-
-        prepared = runtime_jit_lookup_prepared(runtime, frame, opcode_pc);
-        /* Bind decoded argument bytes for any non-call/control operation.
-         * No dynamic control state or resource pointers enter the cache. */
-        if (prepared && !ctx.has_call && job->reg_count <= 5U) {
-            size_t bytes = 0;
-            for (size_t i = 0; i < job->reg_count; ++i) bytes += job->reg_window[i].size;
-            if (bytes <= sizeof(prepared->immediate)) {
-                bytes = 0;
-                prepared->arg_count = job->reg_count;
-                for (size_t i = 0; i < job->reg_count; ++i) {
-                    const fa_JobDataFlow* arg = &job->reg_window[i];
-                    prepared->arg_sizes[i] = arg->size;
-                    memcpy(prepared->immediate + bytes, arg->storage, arg->size);
-                    bytes += arg->size;
-                }
-                prepared->immediate_size = scalar_immediate ? job->reg->size : 0;
-                prepared->source_pc = opcode_pc;
-                prepared->next_pc = frame->pc;
-                fa_ops_sequence_bind(prepared);
-            }
-        }
         if (prepared) {
             status = fa_jit_execute_prepared_op(prepared, runtime, job);
             runtime->jit_prepared_executions++;
@@ -4952,40 +5124,22 @@ static int runtime_execute_job_internal(fa_Runtime* runtime,
             status = fa_execute_op(opcode, runtime, job);
         }
         if (status != FA_RUNTIME_OK) {
-            runtime_instruction_context_free(&ctx);
             break;
         }
 
         if (ctx.has_call) {
-            uint32_t call_target = ctx.call_target;
-            if (opcode == 0x10 || opcode == 0x11) {
-                if (job->instructionPointer > UINT32_MAX) {
-                    runtime_instruction_context_free(&ctx);
-                    status = FA_RUNTIME_ERR_TRAP;
-                    break;
-                }
-                call_target = (uint32_t)job->instructionPointer;
-            }
-            job->instructionPointer = 0;
-            status = runtime_call_function(runtime, frames, &depth, job, call_target);
-            runtime_instruction_context_free(&ctx);
-            if (status != FA_RUNTIME_OK) {
+            if (job->instructionPointer > UINT32_MAX) {
+                status = FA_RUNTIME_ERR_TRAP;
                 break;
             }
-            continue;
+            const uint32_t call_target = (uint32_t)job->instructionPointer;
+            job->instructionPointer = 0;
+            status = runtime_call_function(runtime, frames, &depth, job, call_target);
         }
-
-        if (ctx.request_return || ctx.request_end) {
-            runtime_pop_frame(frames, &depth);
-            runtime_instruction_context_free(&ctx);
-            continue;
-        }
-
-        runtime_instruction_context_free(&ctx);
     }
 
     while (depth > 0) {
-        runtime_pop_frame(frames, &depth);
+        runtime_pop_frame(runtime, frames, &depth);
     }
     runtime->active_locals = NULL;
     runtime->active_locals_count = 0;

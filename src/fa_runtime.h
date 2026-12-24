@@ -1,17 +1,30 @@
 #pragma once
 
 #include "fa_types.h"
+#include "fa_arch.h"
 #include "helpers/dynamic_list.h"
 #include "fa_job.h"
 #include "fa_wasm_stream.h"
 #include "fa_jit.h"
 
 struct fa_JitProgramCacheEntry;
+struct fa_RuntimeFunctionCode;
 struct fa_RuntimeHostBinding;
 struct fa_RuntimeHostMemoryBinding;
 struct fa_RuntimeHostTableBinding;
 
 #define FA_WASM_PAGE_SIZE 65536U
+
+/* Default for fa_Runtime.function_code_budget: heap bytes of decoded function
+ * code (bodies of disk-backed modules, block tables) kept for idle functions.
+ * Functions on the call stack always stay loaded and are shared by recursion. */
+#ifndef FA_RUNTIME_CODE_CACHE_BYTES
+#if defined(FAYASM_TARGET_EMBEDDED)
+#define FA_RUNTIME_CODE_CACHE_BYTES (16U * 1024U)
+#else
+#define FA_RUNTIME_CODE_CACHE_BYTES (64U * 1024U * 1024U)
+#endif
+#endif
 
 enum {
     FA_RUNTIME_OK = 0,
@@ -145,6 +158,14 @@ typedef struct fa_Runtime {
     size_t jit_cache_bytes;
     uint32_t jit_cache_eviction_cursor;
     bool jit_cache_prescanned;
+    /* Bumped whenever prepared-program storage is released or moved. */
+    uint64_t jit_program_epoch;
+    /* Lazily loaded per-function code; see FA_RUNTIME_CODE_CACHE_BYTES. Hosts
+     * may change the budget at any time; 0 keeps only active functions. */
+    struct fa_RuntimeFunctionCode** function_code;
+    uint32_t function_code_count;
+    size_t function_code_bytes;
+    size_t function_code_budget;
     struct fa_RuntimeHostBinding* host_bindings;
     uint32_t host_binding_count;
     uint32_t host_binding_capacity;
@@ -236,3 +257,38 @@ bool fa_Runtime_deserializeMemory(fa_Runtime* runtime,
                                   uint32_t memory_index,
                                   const uint8_t* buffer,
                                   size_t size);
+
+/* Versioned serialization for one table (kind FA_SPILL_KIND_TABLE). The body
+   header holds u8 elem_type, u8 has_max, u16 zero, u32 size, u32 max_size, u32
+   zero; one u32 funcref (0 null, else function index + 1) follows per element.
+   A non-null externref is a process-local host value, so serializing a table
+   that holds one fails. Restoring checks the whole blob against the attached
+   module before replacing anything and never writes to a host-owned table. */
+#define FA_SPILL_TABLE_BODY_HEADER_BYTES 16u
+size_t fa_Runtime_serializedTableSize(const fa_Runtime* runtime, uint32_t table_index);
+bool fa_Runtime_serializeTable(const fa_Runtime* runtime,
+                               uint32_t table_index,
+                               uint8_t* out,
+                               size_t capacity,
+                               size_t* written_out);
+bool fa_Runtime_deserializeTable(fa_Runtime* runtime,
+                                 uint32_t table_index,
+                                 const uint8_t* buffer,
+                                 size_t size);
+
+/* Versioned serialization for all globals (kind FA_SPILL_KIND_GLOBALS). The
+   body header holds u32 count and u32 zero; each record is u8 valtype, u8
+   is_mutable, six zero bytes, and a 16-byte little-endian value. Only mutable
+   globals carry and restore a value; immutable ones keep what the module or
+   host supplied, and only their type is checked. Mutable non-null externrefs
+   cannot be serialized. Restoring is all-or-nothing. */
+#define FA_SPILL_GLOBALS_BODY_HEADER_BYTES 8u
+#define FA_SPILL_GLOBAL_RECORD_BYTES 24u
+size_t fa_Runtime_serializedGlobalsSize(const fa_Runtime* runtime);
+bool fa_Runtime_serializeGlobals(const fa_Runtime* runtime,
+                                 uint8_t* out,
+                                 size_t capacity,
+                                 size_t* written_out);
+bool fa_Runtime_deserializeGlobals(fa_Runtime* runtime,
+                                   const uint8_t* buffer,
+                                   size_t size);

@@ -16,7 +16,7 @@ import subprocess
 import time
 
 
-WORKLOADS = [
+STATS_WORKLOADS = [
     ("mean(500k)", "sample_stats_mean", ["i32:500000"]),
     ("variance(500k)", "sample_stats_variance", ["i32:500000"]),
     ("linreg(500k)", "sample_linreg_slope", ["i32:500000"]),
@@ -28,11 +28,24 @@ WORKLOADS = [
     ("startup", "sample_prime_count", ["i32:2"]),
 ]
 
+CALL_WORKLOADS = [
+    ("fib(27)", "sample_fib", ["i32:27"]),
+    ("gcd_sum(30k)", "sample_gcd_sum", ["i32:30000"]),
+    ("quicksort(4096)", "sample_quicksort_checksum", ["i32:4096", "i32:99"]),
+    ("dispatch(200k)", "sample_dispatch_loop", ["i32:200000", "i32:42"]),
+]
+
+SUITES = {
+    "stats": ("wasm_samples/build/stats_suite.wasm", STATS_WORKLOADS),
+    "calls": ("wasm_samples/build/call_suite.wasm", CALL_WORKLOADS),
+}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", action="append", required=True, metavar="LABEL=BINARY")
-    parser.add_argument("--fixture", type=Path, default=Path("wasm_samples/build/stats_suite.wasm"))
+    parser.add_argument("--suite", choices=sorted(SUITES), default="stats")
+    parser.add_argument("--fixture", type=Path, help="Override the suite's default module")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--microcode", type=int, nargs="+", choices=[0, 1], default=[0, 1])
     parser.add_argument("--sequence-mode", action="append", default=[], metavar="LABEL=0|1",
@@ -41,7 +54,8 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    fixture = args.fixture.resolve(strict=True)
+    default_fixture, workloads = SUITES[args.suite]
+    fixture = (args.fixture or Path(default_fixture)).resolve(strict=True)
     variants = []
     sequence_modes = {}
     overrides = dict(spec.split("=", 1) for spec in args.sequence_mode)
@@ -58,12 +72,12 @@ def main():
         parser.error("--sequence-mode names an unknown variant")
     if len({v[0] for v in variants}) != len(variants):
         parser.error("variant labels and microcode modes must be unique")
-    report = {"platform": platform.platform(), "fixture_sha256": hashlib.sha256(fixture.read_bytes()).hexdigest(),
+    report = {"platform": platform.platform(), "suite": args.suite, "fixture_sha256": hashlib.sha256(fixture.read_bytes()).hexdigest(),
               "repeats": args.repeats, "timer": "perf_counter, whole process, seconds",
               "variants": {label: {"binary": binary, "microcode": mode,
                                    "sequences": sequence_modes[label]} for label, binary, mode in variants},
               "workloads": {}}
-    for name, export, call_args in WORKLOADS:
+    for name, export, call_args in workloads:
         expected = None
         samples = {label: [] for label, _, _ in variants}
         # A warmup per variant is excluded; each measurement is a fresh process.

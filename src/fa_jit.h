@@ -33,7 +33,9 @@
 
 typedef enum {
     FA_SPILL_KIND_JIT_OPCODES = 1,
-    FA_SPILL_KIND_MEMORY = 2
+    FA_SPILL_KIND_MEMORY = 2,
+    FA_SPILL_KIND_TABLE = 3,
+    FA_SPILL_KIND_GLOBALS = 4
 } fa_SpillKind;
 
 /* Little-endian primitive accessors shared by every spill payload so the
@@ -103,6 +105,8 @@ typedef struct {
     uint32_t max_cache_percent;
     uint32_t max_ops_per_chunk;
     uint32_t max_chunks;
+    /* Chunks one function may occupy; 0 behaves like 1. */
+    uint32_t max_chunks_per_function;
     uint32_t min_hot_loop_hits;
     uint64_t min_executed_ops;
     float min_advantage_score;
@@ -115,12 +119,13 @@ typedef struct {
     uint64_t cache_budget_bytes;
     uint32_t max_ops_per_chunk;
     uint32_t max_chunks;
+    uint32_t max_ops_per_function; /* 0: limited by the byte budget only */
 } fa_JitBudget;
 
 typedef struct {
     uint64_t executed_ops;
     uint64_t decoded_ops;
-    uint64_t hot_loop_hits;
+    uint64_t hot_loop_hits; /* loop back-edges and repeated function entries */
 } fa_JitStats;
 
 typedef struct {
@@ -132,26 +137,37 @@ typedef struct {
 
 struct fa_SequenceContext;
 struct fa_JitPreparedOp;
-typedef int (*fa_SequenceOperation)(struct fa_SequenceContext*, const struct fa_JitPreparedOp*);
+/* top points one past the newest temporary register. A delegate returns the new
+ * top, or NULL after recording why the straight-line path ended. */
+typedef fa_JobValue* (*fa_SequenceOperation)(struct fa_SequenceContext*,
+                                             const struct fa_JitPreparedOp*,
+                                             fa_JobValue* top);
 
 typedef struct fa_JitPreparedOp {
-    const fa_WasmOp* descriptor;
-    Operation steps[FA_JIT_MAX_STEPS_PER_OP];
-    uint8_t step_count;
+    /* Serial-execution state, kept together at the front of the record. Links
+     * are caches into the same program and are never persisted. */
+    fa_SequenceOperation sequence_operation;
+    struct fa_JitPreparedOp* link;        /* fallthrough successor */
+    struct fa_JitPreparedOp* branch_link; /* last taken-branch successor */
+    uint32_t exit_pc;    /* pc after span; zero means next_pc */
+    uint8_t span;        /* source instructions this record executes */
+    uint8_t scalar_hits; /* bound scalar immediates this record reuses */
     /* Runtime-bound argument bytes, in decoder push order, never persisted.
      * immediate_size records scalar local/global/constant width for counters;
      * next_pc == 0 marks an unbound instruction (including after spill/load).
      * All metadata below is included in the prepared-program byte budget. */
     uint8_t immediate_size;
+    uint8_t arg_count;
     uint8_t immediate[32];
     uint32_t next_pc;
     uint32_t source_pc;
-    uint32_t link_index; /* next prepared index + 1; zero resolves lazily */
-    uint8_t arg_sizes[5];
-    uint8_t arg_count;
-    fa_SequenceOperation sequence_operation;
     uint64_t memory_offset;
-    uint32_t memory_index;
+    uint32_t memory_index; /* or the folded local.set/tee index */
+    uint8_t arg_sizes[5];
+    uint8_t step_count;
+    uint8_t fused_store; /* local.set/tee opcode folded into this record */
+    const fa_WasmOp* descriptor;
+    const Operation* steps; /* static microcode program or descriptor handler */
 } fa_JitPreparedOp;
 
 typedef struct {

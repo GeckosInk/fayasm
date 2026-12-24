@@ -33,6 +33,7 @@ Generated files:
 - `wasm_samples/build/memory_ops.wasm` (array sort, data-segment lookup, `memcpy`/`memset` -> `memory.copy`/`memory.fill`; built with `-mbulk-memory`)
 - `wasm_samples/build/integer_ops.wasm` (signed division/remainder, i32/i64 rotate/population-count/leading-zero operators, and nested calls that preserve earlier expression operands)
 - `wasm_samples/build/stats_suite.wasm` (statistical/algorithmic benchmark + smoke module: PRNG, mean, Welford variance, linear regression, Pearson correlation, Monte Carlo pi, prime sieve, matrix multiply + i64 checksum, combined pipeline entry; parameterized by `n` so it doubles as a scalable benchmark — see `studies/runtime/stats_benchmarks.md`)
+- `wasm_samples/build/call_suite.wasm` (recursion, calls in loops, recursive quicksort over linear memory, and `call_indirect` in a loop; also the call benchmark — see `studies/runtime/control_flow_benchmarks.md`)
 
 ## Runtime Tests
 

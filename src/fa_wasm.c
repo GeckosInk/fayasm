@@ -1550,6 +1550,25 @@ int wasm_load_globals(WasmModule* module) {
                 global->init_kind = WASM_GLOBAL_INIT_GET;
                 break;
             }
+            case 0xD0: /* ref.null */
+            {
+                uint8_t null_type = 0;
+                if (wasm_stream_read(module, &null_type, 1) != 1 || null_type != valtype) {
+                    return -1;
+                }
+                global->init_kind = WASM_GLOBAL_INIT_REF_NULL;
+                break;
+            }
+            case 0xD2: /* ref.func: init_raw is the function index */
+            {
+                const uint32_t index = read_uleb128(module, &size_read);
+                if (size_read == 0 || valtype != VALTYPE_FUNCREF) {
+                    return -1;
+                }
+                global->init_raw = index;
+                global->init_kind = WASM_GLOBAL_INIT_CONST;
+                break;
+            }
             default:
                 return -1;
         }
@@ -1814,6 +1833,19 @@ uint8_t* wasm_load_function_body(WasmModule* module, uint32_t func_idx) {
     return body;
 }
 
+const uint8_t* wasm_function_body_view(const WasmModule* module, uint32_t func_idx) {
+    if (!module || !module->buffer || !module->functions || func_idx >= module->num_functions) {
+        return NULL;
+    }
+    const WasmFunction* func = &module->functions[func_idx];
+    if (func->is_imported || func->body_size == 0 || func->body_offset < 0 ||
+        (uint64_t)func->body_offset > module->buffer_size ||
+        func->body_size > module->buffer_size - (size_t)func->body_offset) {
+        return NULL;
+    }
+    return module->buffer + (size_t)func->body_offset;
+}
+
 // Funzione per visualizzare informazioni sul modulo
 void wasm_print_info(WasmModule* module) {
     printf("=== WASM Module Info ===\n");
@@ -1907,7 +1939,8 @@ void wasm_print_info(WasmModule* module) {
         printf("\n=== Globals (%u) ===\n", module->num_globals);
         for (uint32_t i = 0; i < module->num_globals; i++) {
             const char* kind = module->globals[i].is_imported ? "import" :
-                (module->globals[i].init_kind == WASM_GLOBAL_INIT_GET ? "get" : "const");
+                (module->globals[i].init_kind == WASM_GLOBAL_INIT_GET ? "get" :
+                 module->globals[i].init_kind == WASM_GLOBAL_INIT_REF_NULL ? "null" : "const");
             if (module->globals[i].is_imported) {
                 printf("Global %u: Type=0x%02X, Mutable=%s, Kind=%s\n",
                        i,

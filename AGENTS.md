@@ -42,9 +42,9 @@ When sources disagree, inspect the relevant code and focused test. Fix stale doc
 
 - Replace remaining opcode switch towers incrementally with table-driven handlers and macro-built, pre-stacked micro-op sequences.
 - Keep `fa_jit` responsible for resource decisions, opcode-to-microcode preparation, and prepared-program persistence. Feed decoded opcode streams to `fa_jit_prepare_program_from_opcodes`.
-- Serial prepared execution is owned by `src/fa_ops_sequence.c`: macro-built typed scalar delegates share a flat temporary register bank across instructions. Every exit materializes values; generic delegates snapshot their record before callbacks and end the sequence. Bind records only after successful decode, never across calls/control; count every consumed opcode and obey chunk/cache budgets. Resource probes occur once per JIT context; stats updates reuse that snapshot. `FAYASM_JIT_SEQUENCES=0` is the comparison escape hatch.
-- Prepared records bind argument bytes for non-call/control operations after successful decode, including SIMD/bulk contexts. Bindings are budgeted cache data: spill only opcodes and rebind after load. `jit_bytecode_executions` counts reuse per execution. Numeric register macros specialize exact typed operands and retain generic fallbacks; reacquire stack pointers after a pop because circular refill can move values.
-- Extend microcode coverage only with measured benefit on the real-toolchain fixtures, especially `stats_suite`; use the controlled bytecode/backend comparisons in `studies/runtime/stats_benchmarks.md` and keep embedded claims separate from native timings.
+- Serial prepared execution is owned by `src/fa_ops_sequence.c`: typed delegates share a flat temporary register bank across instructions, including control flow within one function. Every exit materializes values. Calls end the run with a ready target; the runtime owns call frames. Generic delegates snapshot their record before callbacks and may continue only if `jit_program_epoch` is unchanged. Bind records only after successful decode, count every consumed opcode, and obey the chunk/function/cache budgets. Resource probes occur once per JIT context; stats updates reuse that snapshot. `FAYASM_JIT_SEQUENCES=0` is the comparison escape hatch.
+- Prepared records bind argument bytes after successful decode, including SIMD/bulk contexts and static control operands. Blocks with parameters and `unreachable` stay unbound. Bindings are budgeted cache data: spill only opcodes and rebind after load. `jit_bytecode_executions` counts reuse per execution. Numeric register macros specialize exact typed operands and retain generic fallbacks; reacquire stack pointers after a pop because circular refill can move values.
+- Extend microcode coverage only with measured benefit on the real-toolchain fixtures, especially `stats_suite` and `call_suite`; use the controlled comparisons in `studies/runtime/control_flow_benchmarks.md` and keep embedded claims separate from native timings.
 
 ### Portable low-resource operation
 
@@ -60,12 +60,16 @@ When sources disagree, inspect the relevant code and focused test. Fix stale doc
 ## Critical Implementation Contracts
 
 - **Funcref representation:** `0` means null and function index `n` is stored as `n + 1`. Use `fa_funcref_encode_u32` and `fa_funcref_decode_u32` from [`src/fa_types.h`](src/fa_types.h); never store a raw function index in a funcref carrier. `test_call_indirect_function_zero`, `test_call_indirect_null_trap`, and `test_ref_ops_basic` in [`test/main.c`](test/main.c) guard this.
-- **Spill envelope:** every persisted JIT or memory blob starts with the fixed 16-byte little-endian `FA_SPILL_*` envelope from [`src/fa_jit.h`](src/fa_jit.h). JIT blobs contain opcode streams and rebuild microcode on load; raw `Operation` pointers must never be serialized. Memory blobs add the self-describing memory sub-header from [`src/fa_runtime.h`](src/fa_runtime.h). The `test_spill_envelope_*` regressions reject wrong magic, version, kind, size, and truncation.
+- **Spill envelope:** every persisted JIT or memory blob starts with the fixed 16-byte little-endian `FA_SPILL_*` envelope from [`src/fa_jit.h`](src/fa_jit.h). JIT blobs contain opcode streams and rebuild microcode on load; raw `Operation` pointers must never be serialized. Memory, table, and globals blobs add the body headers documented in [`src/fa_runtime.h`](src/fa_runtime.h). Table and globals restores validate the whole blob against the attached module before changing anything, never replace host-owned tables, and refuse non-null externrefs because those are process-local. The `test_spill_envelope_*` regressions reject wrong magic, version, kind, size, and truncation.
 - **Call-frame stack base:** after callee arguments are removed, the function control frame records the remaining caller stack height in `runtime_push_frame`; result unwinding must preserve operands below that height. `test_wasm_sample_nested_calls` protects this fixed regression.
-- **Branch arity:** `runtime_branch_to_label` unwinds loop branches with loop parameter types when present and other branches with result types. `runtime_unwind_stack_to` must validate types before restoring values. The block/loop/branch tests in [`test/main.c`](test/main.c) enforce this.
+- **Branch arity:** a label of a `loop` takes the loop's parameter types, even when that list is empty; every other label takes the block's result types. `fa_frame_label_types` in [`src/fa_frame_internal.h`](src/fa_frame_internal.h) is the single definition, used by `runtime_branch_to_label` and the sequence executor. Unwinding must validate types before changing the stack. The block/loop/branch tests and `test_jit_sequence_control_parity` in [`test/main.c`](test/main.c) enforce this.
+- **Function code cache:** `runtime_load_function_code` records each body's locals and every block's types and `else`/`end` offsets in one pass. Frames share the entry through `active_frames`; eviction under `function_code_budget` must never free code with live frames. In-memory modules lend their body bytes (`wasm_function_body_view`), so the module must outlive the runtime attachment. Run `test_function_code_cache_disabled`.
+- **Program epoch:** any code that frees or moves prepared-program storage must increment `jit_program_epoch`; the executor uses it to decide whether its record pointers are still valid after a generic handler. Growing a program clears cached links. Run `test_jit_eviction_across_calls` and `test_jit_sequence_callback_eviction`.
+- **Operand fusion:** a fused record must check every condition before changing state and otherwise split into its original instructions, so traps, type mismatches, and depth-cap failures happen on the same instruction as unfused code. Consumers keep their own records because branches can enter there. Run the `fused` filter.
+- **Host binding lifetime:** host bindings belong to the runtime, not to an attached module. Attach and JIT-cache clearing must keep them. Run `test_host_bind_before_attach`.
 - **Decode-path parity:** instruction immediates are interpreted in `runtime_decode_instruction`, skipped during block scanning in `runtime_skip_immediates`, and skipped during JIT prescan in `runtime_prescan_skip_immediates`. Any opcode or prefixed subopcode change must update all applicable paths. Scalar `0xFC` subopcodes `0..7` are immediate-free. Assemble signed LEB payload bits with unsigned shifts and then preserve the bit pattern when converting to the signed result; signed negative-mask shifts are undefined C.
 - **Bounded job windows:** `fa_JobStack` defaults to keeping its newest `FA_JOB_REGISTER_WINDOW_SIZE` typed operands inline, spilling older values. With `FA_JOB_FIXED_REGISTERS=1`, the first N operands stay at fixed indices and newer values overflow instead. Both use retained contiguous storage and the same public helpers. `FA_JOB_STACK_MAX_DEPTH` is a hard safety cap. Decoded immediates use the separate fixed `FA_JOB_DATA_FLOW_WINDOW_SIZE` window; overflow must fail, never evict an older entry. Keep the immediate window at least five entries for multi-memory SIMD lane instructions, preserve LIFO decode/handler parity, and run the `job-window` plus `test_simd_multi_memory_load32_lane` regressions.
-- **Budget-capped JIT preparation:** `runtime_jit_maybe_prepare` compares `prepared_source_count` with the target capped by both `max_ops_per_chunk` and resident byte budget, not the uncapped recorded opcode count. Do not regress large bodies into per-instruction re-preparation; run `test_jit_large_body_prepare_once`.
+- **Budget-capped JIT preparation:** `runtime_jit_maybe_prepare` compares `prepared_source_count` with the target capped by both the per-function allowance (`max_ops_per_chunk` × `max_chunks_per_function`) and resident byte budget, not the uncapped recorded opcode count. Do not regress large bodies into per-instruction re-preparation; run `test_jit_large_body_prepare_once`.
 - **Imported resource ownership:** imported memory/table buffers remain host-owned. Runtime reset, growth, deserialization, and rebind paths must honor `is_host`/`owns_data` and must not free or overwrite buffers the runtime does not own. Run the imported binding/rebind tests and memory spill tests.
 - **Host-call type checking:** host callbacks consume arguments and set results only through the signature-aware `fa_RuntimeHostCall_*` helpers or equivalent checks. A callback returning mismatched result kinds must trap.
 - **SIMD dispatch coverage:** `g_simd_dispatch` is built from `kSimdRanges`. A new SIMD subopcode belongs in its owning family handler and requires a matching range update or new range plus a direct regression.
@@ -79,11 +83,11 @@ Primary execution:
 
 Microcode side path:
 
-`decoded opcode` → per-function runtime cache → `runtime_jit_maybe_prepare` → `fa_jit_prepare_program_from_opcodes` → bound argument records + cached links → macro-built serial delegates → `fa_jit_execute_sequence` → synchronized public stack at control/call/generic boundaries (single-op dispatch remains the cold/fallback path)
+`decoded opcode` → per-function runtime cache → `runtime_jit_maybe_prepare` → `fa_jit_program_extend` → bound argument records + cached links (+ fused operand groups) → `fa_sequence_run` over delegates and the frame's control stack → synchronized public stack at calls and every exit (single-op dispatch remains the cold/fallback path)
 
 Offload side path:
 
-`trap or cache pressure` → runtime spill/load hook → `fa_jit_program_serialize` or `fa_Runtime_serializeMemory` → host-owned storage → matching deserialize function → validated, reconstructed runtime state
+`trap or cache pressure` → runtime spill/load hook → `fa_jit_program_serialize` or `fa_Runtime_serializeMemory` → host-owned storage → matching deserialize function → validated, reconstructed runtime state. Tables and globals have no hook: hosts call their serializers directly.
 
 Fixture flow:
 
@@ -184,6 +188,7 @@ Defines parsed module metadata for sections, signatures, functions, globals, mem
 
 - **Key types:** `WasmModule`, `WasmFunctionType`, `WasmFunction`, `WasmMemory`, `WasmTable`, `WasmElementSegment`, `WasmDataSegment`.
 - **Public flow:** `wasm_module_init*` followed by explicit `wasm_load_*` phases, then `wasm_module_free`.
+- **Body access:** `wasm_function_body_view` borrows a body from an in-memory module and returns `NULL` for disk-backed ones; `wasm_load_function_body` always returns a copy.
 - **Common mistake:** assuming `wasm_module_init*` parses every section; callers must invoke the load phases they need.
 
 ### [`src/fa_wasm.c`](src/fa_wasm.c)
@@ -207,7 +212,8 @@ Declares the lazy single-function instruction stream and cursor/LEB128/address-m
 Implements stream initialization, function load/unload, byte and LEB128 reads, PC movement, and global-offset mapping.
 
 - **Key functions:** `wasm_instruction_stream_load_function`, `wasm_instruction_stream_read_uleb128`, `wasm_instruction_stream_read_sleb128`, `wasm_get_function_details_from_global_offset`.
-- **Tests:** [`test/test_fa_wasm_stream.c`](test/test_fa_wasm_stream.c) and [`test/test_branches_fa_wasm_stream.c`](test/test_branches_fa_wasm_stream.c), currently not registered in CMake.
+- **Contract:** 32-bit LEB128 reads are strict. Truncated or oversized encodings fail and leave the PC and output unchanged.
+- **Tests:** [`test/test_fa_wasm_stream.c`](test/test_fa_wasm_stream.c) and [`test/test_branches_fa_wasm_stream.c`](test/test_branches_fa_wasm_stream.c).
 
 ### [`src/fa_ops.h`](src/fa_ops.h)
 
@@ -246,11 +252,17 @@ Owns scalar integer/float arithmetic, comparison, conversion, reinterpretation, 
 
 ### [`src/fa_ops_sequence.c`](src/fa_ops_sequence.c)
 
-Owns the serial prepared executor, flat temporary register bank, macro lists generating all scalar numeric and scalar memory delegates, and generic synchronization adapter. Argument records bind in the runtime; instruction links resolve once and are discarded with their program. Native delegates must not invoke external hooks. Generic delegates snapshot their record, materialize operands/arguments, and stop after executing because a hook may evict the active program. The chunk cap and resident byte budget still bound coverage; temporary replacement allocations may coexist with the old program before commit.
+Owns the serial prepared executor: the flat register bank, macro lists generating all scalar numeric and memory delegates, global and control-flow delegates, operand fusion (`FA_SEQUENCE_FUSION`, off on embedded targets), and the generic synchronization adapter. A delegate returns the new register top, or `NULL` after recording an exit, jump, bail, or split. Native delegates must not invoke external hooks. `fa_jit_execute_sequence` is the public wrapper; without a call frame it stops at control flow and after generic delegates.
+
+- **Common mistake:** changing state before the last check that can bail. The common decoder repeats a bailed instruction from the start.
 
 ### [`src/fa_sequence_internal.h`](src/fa_sequence_internal.h)
 
-Private preparation/binding bridge shared by JIT, runtime, and opcode implementation; do not include all opcode-private helpers in the runtime because some legacy static helper names overlap.
+Private preparation/binding/run bridge shared by JIT, runtime, and opcode implementation; do not include all opcode-private helpers in the runtime because some legacy static helper names overlap.
+
+### [`src/fa_frame_internal.h`](src/fa_frame_internal.h)
+
+Private call-frame, control-frame, and decoded-function-code layouts shared by [`src/fa_runtime.c`](src/fa_runtime.c) and [`src/fa_ops_sequence.c`](src/fa_ops_sequence.c). Not installed API; owns `fa_frame_label_types` and `fa_frame_control_push`.
 
 ### [`src/fa_ops_call.c`](src/fa_ops_call.c)
 
@@ -284,7 +296,7 @@ Implements system probing, resource/advantage decisions, environment overrides, 
 
 ### [`src/fa_runtime.h`](src/fa_runtime.h)
 
-Declares runtime state, status codes, memory/table ownership, execution APIs, host import ABI, trap/spill hooks, and linear-memory serializers.
+Declares runtime state, status codes, memory/table ownership, execution APIs, host import ABI, trap/spill hooks, and memory/table/globals serializers.
 
 - **Key types:** `fa_Runtime`, `fa_RuntimeMemory`, `fa_RuntimeTable`, `fa_RuntimeHostCall`, `fa_RuntimeTrapHooks`, `fa_RuntimeSpillHooks`.
 - **Primary API:** `fa_Runtime_attachModule`, `fa_Runtime_createJob`, `fa_Runtime_executeJob`, `fa_Runtime_executeJobWithArgs`, host/import binders, trap/spill controls, and memory serialization.
@@ -294,9 +306,9 @@ Declares runtime state, status codes, memory/table ownership, execution APIs, ho
 
 Owns module attachment, execution frames, locals/globals, control-flow unwinding, imports, runtime memories/tables, instruction decoding, JIT caches, traps, and offload.
 
-- **Key phases:** `runtime_init_globals`/`runtime_memory_init`/`runtime_tables_init`/`runtime_segments_init`; `runtime_push_frame`; `runtime_decode_instruction`; `runtime_execute_control_op`; `runtime_execute_job_internal`.
-- **JIT landmarks:** `runtime_jit_cache_prescan`, `runtime_jit_record_opcode`, `runtime_jit_maybe_prepare`, `runtime_jit_lookup_prepared`.
-- **Boundary landmarks:** `runtime_call_imported`, `runtime_apply_attached_memory_rebind`, `runtime_apply_attached_table_rebind`, `fa_Runtime_serializeMemory`, `fa_Runtime_deserializeMemory`.
+- **Key phases:** `runtime_init_globals`/`runtime_memory_init`/`runtime_tables_init`/`runtime_segments_init`; `runtime_load_function_code`; `runtime_push_frame`; `runtime_decode_instruction`; `runtime_execute_control_op`; `runtime_execute_job_internal`.
+- **JIT landmarks:** `runtime_jit_cache_prescan`, `runtime_jit_record_opcode`, `runtime_jit_maybe_prepare`, `runtime_jit_prepare_program`, `runtime_bind_prepared`, `runtime_jit_lookup_prepared`.
+- **Boundary landmarks:** `runtime_call_imported`, `runtime_apply_attached_memory_rebind`, `runtime_apply_attached_table_rebind`, `fa_Runtime_serializeMemory`/`Table`/`Globals` and their deserializers.
 - **Tests:** most runtime areas in [`test/main.c`](test/main.c).
 - **Common mistakes:** changing only one decoder/skip path, losing caller operands during frame setup/unwind, freeing host buffers, or enabling desktop loader code on embedded targets.
 
@@ -313,25 +325,25 @@ Currently contains only basic includes and is not a complete umbrella for the pu
 
 ### [`test/CMakeLists.txt`](test/CMakeLists.txt)
 
-Builds and registers only `test/main.c` as `fayasm_test_main`, adds the `check` target, and registers one CTest test.
+Builds one executable per test file (`fayasm_test_main`, `fayasm_test_stream`, `fayasm_test_stream_branches`), registers each with CTest from the source root so fixtures resolve, and adds the `check` target.
 
-- **Common mistake:** assuming the unused `TEST_SOURCES` glob causes every `test/*.c` file to compile.
+- **Common mistake:** assuming a new `test/*.c` file is picked up automatically; add a `fayasm_add_test` line.
 
 ### [`test/main.c`](test/main.c)
 
 Owns the active regression harness, in-memory module builders, offload/host test doubles, optional real-WASM smoke tests, filters, and `kTestCases`.
 
-- **Key subparts:** `ByteBuffer` module construction, `OffloadState`, `run_wasm_sample_export_checked`, `kTestCases`, `test_matches_filter`, `run_tests`.
+- **Key subparts:** `ByteBuffer` module construction, `Program` (`program_open`, `program_step_matches`) for comparing prepared sequences with the plain decoder, `OffloadState`, `run_wasm_sample_export_checked`, `kTestCases`, `test_matches_filter`, `run_tests`.
 - **Interface:** `--list`, `--jit-prescan`, `--jit-prescan-force`, and substring filtering by name, area, or hint.
 - **Common mistake:** fixture tests skip successfully when generated `.wasm` files are absent; a green harness without fixtures does not prove real-toolchain smoke coverage ran.
 
 ### [`test/test_fa_wasm_stream.c`](test/test_fa_wasm_stream.c)
 
-Standalone stream API tests with their own `main`. This file is tracked but is not built or registered by the current CMake test target.
+Standalone test of the stream cursor, strict LEB128 reads, and address mapping.
 
 ### [`test/test_branches_fa_wasm_stream.c`](test/test_branches_fa_wasm_stream.c)
 
-Standalone branch-oriented stream tests with their own `main`. This file is tracked but is not built or registered by the current CMake test target.
+Standalone test that finds matching `else`/`end` positions through the public stream API when the same byte values also occur inside immediates.
 
 ### [`samples/cli-runner/main.c`](samples/cli-runner/main.c)
 
@@ -395,13 +407,15 @@ Contains paired C and Rust sources with matching exported behavior. Keep both va
 - [`memory_ops.c`](wasm_samples/src/memory_ops.c) / [`memory_ops.rs`](wasm_samples/src/memory_ops.rs) — sorting, data lookup, and bulk memory.
 - [`integer_ops.c`](wasm_samples/src/integer_ops.c) / [`integer_ops.rs`](wasm_samples/src/integer_ops.rs) — signed division/remainder, bit operations, and nested-call operand preservation.
 - [`stats_suite.c`](wasm_samples/src/stats_suite.c) / [`stats_suite.rs`](wasm_samples/src/stats_suite.rs) — deterministic statistical/algorithmic smoke and benchmark workloads.
+- [`call_suite.c`](wasm_samples/src/call_suite.c) / [`call_suite.rs`](wasm_samples/src/call_suite.rs) — recursion, calls in loops, quicksort, and indirect dispatch; smoke and benchmark workloads.
 
 ### [`studies/`](studies/)
 
 Research and prototypes are non-production references. Read the relevant study before repeating work:
 
-- [`studies/runtime/sequence_benchmarks.md`](studies/runtime/sequence_benchmarks.md) — current serial-executor comparison, independent probe-only control, synchronization/stack safety, footprint costs, and reproducible raw timing data.
-- [`studies/runtime/stats_benchmarks.md`](studies/runtime/stats_benchmarks.md) — historical bytecode/backend benchmark method and measurements, cache/ABI footprint, large-body JIT regression analysis, and historical window comparisons. [`benchmark_stats.py`](studies/runtime/benchmark_stats.py) interleaves existing builds, checks identical outputs, and records raw timings.
+- [`studies/runtime/control_flow_benchmarks.md`](studies/runtime/control_flow_benchmarks.md) — current results: control flow, calls, code caching, program growth, and operand fusion, with footprint, defects found, and [raw samples](studies/runtime/control_flow_2026-12-24.json).
+- [`studies/runtime/sequence_benchmarks.md`](studies/runtime/sequence_benchmarks.md) — first serial-executor comparison, independent probe-only control, synchronization/stack safety, footprint costs, and reproducible raw timing data.
+- [`studies/runtime/stats_benchmarks.md`](studies/runtime/stats_benchmarks.md) — historical bytecode/backend benchmark method and measurements, cache/ABI footprint, large-body JIT regression analysis, and historical window comparisons. [`benchmark_stats.py`](studies/runtime/benchmark_stats.py) interleaves existing builds, checks identical outputs, and records raw timings for the `stats` or `calls` suite.
 - [`studies/runtime/jit/runtimeCompiledFunctions.md`](studies/runtime/jit/runtimeCompiledFunctions.md) and [`studies/runtime/jit/inRuntimeExec.c`](studies/runtime/jit/inRuntimeExec.c) — runtime-compiled-function concepts and prototype code.
 - [`studies/runtime/prompt.md`](studies/runtime/prompt.md), [`studies/runtime/justInTime.c`](studies/runtime/justInTime.c), and [`studies/runtime/test.c`](studies/runtime/test.c) — hybrid engine design and harness prototypes.
 - [`studies/asm/`](studies/asm/) — AArch64/x86 JIT and register-allocation notes.
@@ -415,7 +429,7 @@ Research and prototypes are non-production references. Read the relevant study b
 
 - **Behavior:** loads modules from files or memory and executes implemented exports with typed arguments/results, locals/globals, nested calls, control flow, memory, tables, refs, bulk operations, and multi-value returns.
 - **Flow and owners:** [`src/fa_wasm.c`](src/fa_wasm.c) → [`src/fa_runtime.c`](src/fa_runtime.c) → [`src/fa_ops.c`](src/fa_ops.c) → [`src/fa_job.c`](src/fa_job.c).
-- **Constraints:** full WASM validation and reference-type block signatures are incomplete; do not market execution of untrusted modules as sandbox-hardened.
+- **Constraints:** full WASM validation is incomplete; do not market execution of untrusted modules as sandbox-hardened.
 - **Tests and gaps:** active harness areas in [`test/main.c`](test/main.c); broaden non-SIMD language/toolchain coverage.
 
 ### Selectable operand storage and immediate windows — Shipped, bounded optimization
@@ -435,10 +449,10 @@ Research and prototypes are non-production references. Read the relevant study b
 
 ### Microcode preparation and cache — Experimental/scaffold
 
-- **Behavior:** resource-gated preparation and serial execution of bound non-control instructions, per-function caches, and budgeted eviction. Macro-generated scalar and memory delegates retain temporary registers across instructions, avoiding opcode/type selection and job-stack helpers in the common path. Control, calls, and generic adapters synchronize state. The per-execution sequence counters expose actual coverage.
-- **Configuration:** `FAYASM_MICROCODE`, `FAYASM_JIT_PRESCAN`, `FAYASM_JIT_PRESCAN_FORCE`, `FAYASM_JIT_SEQUENCES`; default microcode probe requires at least 64 MiB RAM and two CPUs unless overridden.
+- **Behavior:** resource-gated preparation and serial execution of bound non-control instructions, per-function caches, and budgeted eviction. Scalar, memory, global, and control-flow delegates retain temporary registers across instructions, avoiding opcode/type selection and job-stack helpers in the common path. Calls and generic adapters synchronize state. Loop back-edges and repeated function entries both count as hot. The per-execution sequence counters expose actual coverage.
+- **Configuration:** `FAYASM_MICROCODE`, `FAYASM_JIT_PRESCAN`, `FAYASM_JIT_PRESCAN_FORCE`, `FAYASM_JIT_SEQUENCES`; compile-time `FA_SEQUENCE_FUSION` and `FA_RUNTIME_CODE_CACHE_BYTES`; default microcode probe requires at least 64 MiB RAM and two CPUs unless overridden.
 - **Constraints:** this is not native code generation. Preserve `prepared_source_count` semantics and benchmark changes.
-- **Tests and gaps:** `jit` filter and [`studies/runtime/stats_benchmarks.md`](studies/runtime/stats_benchmarks.md); native results are workload/toolchain-specific; fixed-slot performance and cache budgets still need embedded hardware validation.
+- **Tests and gaps:** `jit` filter and [`studies/runtime/control_flow_benchmarks.md`](studies/runtime/control_flow_benchmarks.md); native results are workload/toolchain-specific; fixed-slot performance and cache budgets still need embedded hardware validation.
 
 ### Host imports and resource rebinding — Shipped with platform boundary
 
@@ -448,9 +462,9 @@ Research and prototypes are non-production references. Read the relevant study b
 
 ### Versioned spill/load and ESP32 sample — Shipped API, experimental deployment
 
-- **Behavior:** portable JIT opcode and linear-memory blobs plus trap/spill/load callbacks; the sample stores them on SD.
-- **Constraints:** envelope validation covers structure, not durability, freshness, authenticity, or checksums. Hosts own atomicity and wear policy.
-- **Tests and gaps:** `offload` filter; tables/globals persistence and long-run low-RAM/wear validation are planned.
+- **Behavior:** portable JIT opcode, linear-memory, table, and globals blobs plus trap/spill/load callbacks for JIT programs and memory; the sample stores those two on SD. Globals blobs carry values for mutable globals only.
+- **Constraints:** envelope validation covers structure, not durability, freshness, authenticity, or checksums. Hosts own atomicity and wear policy, and must capture memory, tables, and globals at the same moment for a coherent checkpoint. Dropped-segment state is not persisted.
+- **Tests and gaps:** `offload` filter; whole-instance checkpoints and long-run low-RAM/wear validation are planned.
 
 ### Real-toolchain fixtures and CLI — Shipped developer tooling
 
@@ -488,7 +502,7 @@ Research and prototypes are non-production references. Read the relevant study b
 
 ### Large bodies repeatedly rebuild microcode
 
-- **Symptom / wrong assumption:** a body larger than `max_ops_per_chunk` rebuilds on every instruction and becomes dramatically slower.
+- **Symptom / wrong assumption:** a body larger than its per-function allowance rebuilds on every instruction and becomes dramatically slower.
 - **Cause and invariant:** readiness is compared with the capped source target via `prepared_source_count`.
 - **Safe pattern / regression check:** keep the capped comparison in `runtime_jit_maybe_prepare`; run `test_jit_large_body_prepare_once`.
 - **Status:** fixed regression risk.
@@ -563,10 +577,11 @@ cmake --build build --target package
 - Memories, memory64, multi-memory, bulk memory, and ownership → `memory`, `memory64`, `bulk-memory`, and imported-memory cases.
 - Tables, refs, element expressions, and `call_indirect` → `table`, `refs`, and `call-indirect`.
 - SIMD family dispatch → `simd`; each of the 14 family handlers has a direct case in the active registry.
-- JIT/microcode/cache preparation, serial chains and all-scalar/memory parity, depth caps, callback eviction, probe reuse, bound scalar reuse, and typed binary overflow across spill boundaries → `jit`.
-- Spill envelope, eviction, trap reload, and repeated memory cycles → `offload`.
-- Host imports and live resource rebind → `test_host_import_call` and imported memory/table cases.
-- Stream cursor/LEB128 utilities → the two standalone stream test files; **known gap:** current CMake does not build or run them.
+- JIT/microcode/cache preparation, serial chains, scalar/memory/control/call parity, operand fusion, program growth, depth caps, eviction, probe reuse, bound scalar reuse, and typed binary overflow across spill boundaries → `jit`.
+- Spill envelope for JIT, memory, tables, and globals, eviction, trap reload, and repeated memory cycles → `offload`.
+- Trapping and saturating truncation limits → `trunc`.
+- Host imports, binding lifetime, and live resource rebind → `host` and imported memory/table cases.
+- Stream cursor/LEB128 utilities → `fayasm_test_stream` and `fayasm_test_stream_branches`.
 - ESP32 hardware, SD wear, retention, power-loss behavior, and low-RAM footprint → **known gap:** no automated hardware test.
 
 ## Data, Security, Privacy, and Compatibility Boundaries
@@ -577,7 +592,7 @@ cmake --build build --target package
 - Spill blobs are portable little-endian caches/state containers with magic/version/kind/length validation. They are not authenticated, encrypted, checksummed, transactionally committed, or automatically migrated.
 - Generated `.wasm`, build trees, packages, and device spill files are derived data. Tracked C/Rust fixture sources, C sources/headers, CMake, scripts, and docs are canonical.
 - `FA_SPILL_VERSION` is the persisted-format compatibility boundary. Bump it deliberately for incompatible layout changes and update serializers, samples, tests, and migration/invalidation guidance together.
-- Public C helpers follow scoped camelCase. Treat public struct layouts and status values as compatibility-sensitive even though no formal stability guarantee is published. Serial bytecode adds argument/link/memory metadata and a delegate to `fa_JitPreparedOp`, an execution toggle to `fa_JitConfig`, and counters to `fa_Runtime`; rebuild consumers with matching headers/configuration. These fields do not change the persisted spill format.
+- Public C helpers follow scoped camelCase. Treat public struct layouts and status values as compatibility-sensitive even though no formal stability guarantee is published. `fa_JitPreparedOp`, `fa_JitConfig`, `fa_JitBudget`, and `fa_Runtime` carry execution metadata and change layout between versions; rebuild consumers with matching headers/configuration. These fields do not change the persisted spill format. Adding a spill kind does not require a version bump; changing an existing body layout does.
 - No secrets, credentials, telemetry, remote services, or user-data stores are part of the repository. Do not add real credentials to examples or research logs.
 
 ## Current Status and Known Gaps
@@ -588,8 +603,9 @@ cmake --build build --target package
 - Typed host execution, nested calls, control flow, memory64/multi-memory, multi-value returns, tables/refs, bulk memory, scalar conversions, and core/relaxed SIMD handlers covered by the active harness.
 - Selectable circular/fixed operand storage and allocation-free decoded-immediate forwarding, including retained contiguous overflow storage and compile-time depth/window limits.
 - Callback host imports, desktop dynamic-library imports, imported memories/tables, and live rebind.
-- Resource-gated microcode preparation, macro-generated typed binary handlers, bound scalar bytecode, opcode caches, prescan controls, and stable JIT/memory spill envelopes.
-- Native build wrapper, CLI runner, paired C/Rust fixtures, active regression harness, and CPack configuration.
+- Resource-gated microcode preparation, prepared sequences covering scalar, memory, global, control-flow, and call instructions, operand fusion, opcode and decoded-code caches, prescan controls, and stable JIT/memory/table/globals spill envelopes.
+- Reference-typed block results and `ref.null`/`ref.func` global initializers.
+- Native build wrapper, CLI runner, paired C/Rust fixtures, regression harness and stream tests under CTest, and CPack configuration.
 
 ### Experimental / Scaffold
 
@@ -599,21 +615,20 @@ cmake --build build --target package
 
 ### Known Gaps
 
-- Full WASM validation and reference-type block signatures remain incomplete.
+- Full WASM validation remains incomplete.
 - Future extension proposals and deeper relaxed-SIMD edge cases are not covered.
 - Imported resource limit/mismatch validation needs broader coverage.
-- Tables and globals do not use the shared persisted-state envelope.
-- Standalone stream tests are not registered in CMake/CTest.
+- There is no whole-instance checkpoint; dropped data/element segment state is not persisted, and non-null externrefs cannot be.
 - Low-RAM, repeated offload, SD wear/power-loss, and broader embedded-target behavior need hardware validation.
-- Calls and control flow remain synchronization boundaries; prefixed/generic delegates materialize registers and end the sequence. Binding is lazy and bounded by opcode and byte budgets, so cold instructions and bodies beyond the prepared prefix retain ordinary dispatch. Native machine-code generation and embedded hardware tuning remain future work.
+- Blocks with parameters, `unreachable`, and prefixed operations use the common decoder or generic handlers. Binding is lazy and bounded by opcode and byte budgets, so cold instructions and bodies beyond the per-function allowance keep ordinary dispatch. Native machine-code generation and embedded hardware tuning remain future work.
 
 ### Near-Term Priorities
 
-1. Extend the versioned persistence convention when tables/globals persistence lands.
-2. Replace remaining per-family operator selection only where `stats_suite` measurements justify it.
+1. Build a coherent whole-instance checkpoint on the memory/table/globals serializers, including dropped segments, and use it in the ESP32 sample.
+2. Replace remaining per-family operator selection only where `stats_suite` or `call_suite` measurements justify it.
 3. Expand real-toolchain smoke coverage, especially non-SIMD outputs.
 4. Validate repeated offload and runtime footprint on ESP32-class hardware.
-5. Measure control-boundary and large-body coverage beyond the capped prepared prefix, and validate fixed/circular sizing and prepared-cache footprint on embedded hardware.
+5. Measure fusion, code-cache, per-function chunk, and fixed/circular operand settings on embedded hardware before changing their defaults.
 
 See [`ROADMAP.md`](ROADMAP.md) for detailed status and longer-term direction.
 

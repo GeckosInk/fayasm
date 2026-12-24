@@ -1748,7 +1748,7 @@ static int test_jit_sequence_chain(void) {
     int failed = 0;
     for (int i = 0; i < 4; ++i) {
         if (!execute_expect_i32(runtime, job, 0, 8256) ||
-            (i > 1 && (runtime->jit_sequence_ops != 255 || runtime->jit_sequence_executions < 4 ||
+            (i > 1 && (runtime->jit_sequence_ops != 256 || runtime->jit_sequence_executions != 1 ||
                        runtime->jit_stats.executed_ops != 256))) { failed = 1; break; }
     }
     cleanup_job(runtime, job, module, &bytes, &code);
@@ -1868,6 +1868,846 @@ static int test_jit_sequence_depth_cap(void) {
     failed |= status != FA_RUNTIME_ERR_OUT_OF_MEMORY || job->stack.size != FA_JOB_STACK_MAX_DEPTH ||
               !top || top->payload.i32_value != 1 || executed != 2 || pc != 3;
     fa_JobStack_free(&job->stack); free(job); fa_Runtime_free(runtime);
+    return failed;
+}
+
+/*
+ * Compact programs for control-flow, call, and fusion coverage. Every program
+ * runs twice: once through the plain decoder and once through warmed prepared
+ * sequences. Status, operands, globals, memory, and instruction counts must
+ * agree, so a delegate cannot drift from the reference path unnoticed.
+ */
+typedef struct {
+    uint8_t type;
+    uint8_t i32_locals;
+    const uint8_t* code;
+    size_t size;
+} ProgramFunction;
+
+typedef struct {
+    uint8_t id;
+    const uint8_t* payload;
+    size_t size;
+} ProgramSection;
+
+typedef struct {
+    ByteBuffer bytes;
+    WasmModule* module;
+    fa_Runtime* runtime;
+    fa_Job* job;
+} Program;
+
+static void program_close(Program* program) {
+    cleanup_job(program->runtime, program->job, program->module, &program->bytes, NULL);
+    memset(program, 0, sizeof(*program));
+}
+
+static void program_eager_sequences(fa_JitConfig* config) {
+    config->min_ram_bytes = 0;
+    config->min_cpu_count = 1;
+    config->min_executed_ops = 0;
+    config->min_hot_loop_hits = 0;
+    config->min_advantage_score = 0.0f;
+    config->execute_sequences = true;
+}
+
+/* types is a raw type-section payload; extra sections are raw payloads too. */
+static int program_open(Program* program,
+                        const uint8_t* types, size_t types_size,
+                        const ProgramFunction* functions, uint32_t function_count,
+                        const ProgramSection* sections, size_t section_count,
+                        int sequences) {
+    memset(program, 0, sizeof(*program));
+    test_set_env("FAYASM_MICROCODE", "1");
+    const uint8_t header[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+    ByteBuffer payload = {0};
+    int ok = bb_write_bytes(&program->bytes, header, sizeof(header)) &&
+             bb_write_bytes(&payload, types, types_size) &&
+             append_section(&program->bytes, SECTION_TYPE, &payload);
+    /* An import section, if any, comes first and precedes the functions. */
+    if (ok && section_count > 0 && sections[0].id == SECTION_IMPORT) {
+        bb_reset(&payload);
+        ok = bb_write_bytes(&payload, sections[0].payload, sections[0].size) &&
+             append_section(&program->bytes, SECTION_IMPORT, &payload);
+        sections++;
+        section_count--;
+    }
+    bb_reset(&payload);
+    ok = ok && bb_write_uleb(&payload, function_count);
+    for (uint32_t i = 0; ok && i < function_count; ++i) ok = bb_write_byte(&payload, functions[i].type);
+    ok = ok && append_section(&program->bytes, SECTION_FUNCTION, &payload);
+    for (size_t i = 0; ok && i < section_count; ++i) {
+        bb_reset(&payload);
+        ok = bb_write_bytes(&payload, sections[i].payload, sections[i].size) &&
+             append_section(&program->bytes, sections[i].id, &payload);
+    }
+    bb_reset(&payload);
+    ok = ok && bb_write_uleb(&payload, function_count);
+    for (uint32_t i = 0; ok && i < function_count; ++i) {
+        const ProgramFunction* f = &functions[i];
+        const uint32_t locals_size = f->i32_locals ? 3U : 1U;
+        ok = bb_write_uleb(&payload, (uint32_t)f->size + locals_size) &&
+             bb_write_byte(&payload, f->i32_locals ? 1U : 0U);
+        if (ok && f->i32_locals) {
+            ok = bb_write_byte(&payload, f->i32_locals) && bb_write_byte(&payload, VALTYPE_I32);
+        }
+        ok = ok && bb_write_bytes(&payload, f->code, f->size);
+    }
+    ok = ok && append_section(&program->bytes, SECTION_CODE, &payload);
+    bb_free(&payload);
+    ok = ok && run_job(&program->bytes, &program->runtime, &program->job, &program->module);
+    if (!ok) {
+        program_close(program);
+        return 0;
+    }
+    if (sequences) {
+        program_eager_sequences(&program->runtime->jit_context.config);
+    } else {
+        program->runtime->jit_context.config.min_advantage_score = 2.0f;
+    }
+    return 1;
+}
+
+/* Runs both programs and compares every observable outcome. */
+static int program_step_matches(Program* actual, Program* expected, uint32_t function,
+                                const fa_JobValue* args, uint32_t arg_count, int* status_out) {
+    const int status = fa_Runtime_executeJobWithArgs(actual->runtime, actual->job, function, args, arg_count);
+    const int reference = fa_Runtime_executeJobWithArgs(expected->runtime, expected->job, function, args, arg_count);
+    if (status_out) *status_out = status;
+    const fa_JobStack* a = &actual->job->stack;
+    const fa_JobStack* b = &expected->job->stack;
+    if (status != reference || a->size != b->size ||
+        actual->runtime->jit_stats.executed_ops != expected->runtime->jit_stats.executed_ops) return 0;
+    for (size_t i = 0; i < a->size; ++i) {
+        const fa_JobValue* x = fa_JobStack_peek(a, i);
+        const fa_JobValue* y = fa_JobStack_peek(b, i);
+        if (x->kind != y->kind || x->bit_width != y->bit_width || x->is_signed != y->is_signed ||
+            memcmp(&x->payload, &y->payload, sizeof(x->payload))) return 0;
+    }
+    for (uint32_t i = 0; i < actual->runtime->globals_count; ++i) {
+        if (memcmp(&actual->runtime->globals[i].payload, &expected->runtime->globals[i].payload,
+                   sizeof(fa_JobValuePayload))) return 0;
+    }
+    for (uint32_t i = 0; i < actual->runtime->memories_count; ++i) {
+        const fa_RuntimeMemory* x = &actual->runtime->memories[i];
+        const fa_RuntimeMemory* y = &expected->runtime->memories[i];
+        if (x->size_bytes != y->size_bytes || memcmp(x->data, y->data, (size_t)x->size_bytes)) return 0;
+    }
+    return 1;
+}
+
+/* 0: (i32)->i32  1: ()->i32  2: ()->(i32,i64)  3: (i32)->(i32,i64) */
+static const uint8_t kControlTypes[] = {
+    4, 0x60,1,0x7F,1,0x7F, 0x60,0,1,0x7F, 0x60,0,2,0x7F,0x7E, 0x60,1,0x7F,2,0x7F,0x7E };
+static const uint8_t kControlTable[] = {1, 0x70, 0, 4};
+static const uint8_t kControlMemory[] = {1, 0, 1};
+static const uint8_t kControlGlobal[] = {1, 0x7F, 1, 0x41, 0, 0x0B};
+static const uint8_t kControlElements[] = {1, 0, 0x41, 0, 0x0B, 3, 1, 3, 6}; /* slot 3 stays null */
+static const ProgramSection kControlSections[] = {
+    {SECTION_TABLE, kControlTable, sizeof(kControlTable)},
+    {SECTION_MEMORY, kControlMemory, sizeof(kControlMemory)},
+    {SECTION_GLOBAL, kControlGlobal, sizeof(kControlGlobal)},
+    {SECTION_ELEMENT, kControlElements, sizeof(kControlElements)}};
+
+/* n < 2 ? n : fib(n-1) + fib(n-2) */
+static const uint8_t kFib[] = {
+    0x20,0, 0x41,2, 0x48, 0x04,0x7F, 0x20,0, 0x05,
+    0x20,0, 0x41,1, 0x6B, 0x10,0, 0x20,0, 0x41,2, 0x6B, 0x10,0, 0x6A, 0x0B, 0x0B };
+/* while (n) { switch (n&3) { case 0: a+=1; case 1: a*=3; default: } a^=n; n--; } */
+static const uint8_t kSwitchLoop[] = {
+    0x02,0x40, 0x03,0x40, 0x20,0, 0x45, 0x0D,1,
+    0x02,0x40, 0x02,0x40, 0x02,0x40, 0x20,0, 0x41,3, 0x71, 0x0E,2,0,1,2, 0x0B,
+    0x20,1, 0x41,1, 0x6A, 0x21,1, 0x0C,1, 0x0B,
+    0x20,1, 0x41,3, 0x6C, 0x21,1, 0x0C,0, 0x0B,
+    0x20,1, 0x20,0, 0x73, 0x21,1, 0x20,0, 0x41,1, 0x6B, 0x21,0, 0x0C,0,
+    0x0B, 0x0B, 0x20,1, 0x0B };
+/* A taken br_if carries (i32,i64) and discards the operand below them. */
+static const uint8_t kMultiResult[] = {
+    0x41,9, 0x02,2, 0x41,7, 0x20,0, 0x41,5, 0x6A, 0x20,0, 0xAC, 0x20,0, 0x0D,0,
+    0x1A, 0x1A, 0x1A, 0x41,0x2A, 0x42,0x2B, 0x0B, 0xA7, 0x6A, 0x6A, 0x42,1, 0x0B };
+/* loop (result i32): the back edge takes no values and drops the pending 5. */
+static const uint8_t kLoopResult[] = {
+    0x03,0x7F, 0x41,5, 0x20,0, 0x41,1, 0x6B, 0x22,0, 0x41,0, 0x4A, 0x0D,0,
+    0x1A, 0x41,7, 0x0B, 0x0B };
+static const uint8_t kGlobalLoop[] = {
+    0x03,0x40, 0x23,0, 0x41,2, 0x6A, 0x24,0, 0x20,0, 0x41,1, 0x6B, 0x22,0, 0x41,0, 0x4A, 0x0D,0,
+    0x0B, 0x23,0, 0x0B };
+static const uint8_t kIndirect[] = { 0x20,0, 0x20,0, 0x41,3, 0x71, 0x11,0,0, 0x0B };
+/* mem[n * 8192 + 3] = n, read back + 1: leaves the single page at n == 8 */
+static const uint8_t kMemory[] = {
+    0x20,0, 0x41,0x80,0xC0,0, 0x6C, 0x21,1, 0x20,1, 0x20,0, 0x36,2,3,
+    0x20,1, 0x28,2,3, 0x41,1, 0x6A, 0x0B };
+/* a += 100 / (n - 3) while n > 0: divides by zero once n reaches 3 */
+static const uint8_t kDivideLoop[] = {
+    0x03,0x40, 0x20,1, 0x41,0xE4,0, 0x20,0, 0x41,3, 0x6B, 0x6D, 0x6A, 0x21,1,
+    0x20,0, 0x41,1, 0x6B, 0x22,0, 0x41,0, 0x4A, 0x0D,0, 0x0B, 0x20,1, 0x0B };
+/* return from nested blocks above pending operands: max(n, 11) */
+static const uint8_t kNestedReturn[] = {
+    0x41,1, 0x41,2, 0x02,0x40, 0x03,0x40, 0x41,5, 0x20,0, 0x41,10, 0x4A, 0x04,0x40, 0x20,0, 0x0F, 0x0B,
+    0x1A, 0x20,0, 0x41,1, 0x6A, 0x21,0, 0x0C,0, 0x0B, 0x0B, 0x6A, 0x0B };
+static const uint8_t kIfUnreachable[] = {
+    0x20,0, 0x41,5, 0x46, 0x04,0x40, 0x00, 0x0B,
+    0x20,0, 0x41,1, 0x71, 0x04,0x7F, 0x41,0xE4,0, 0x05, 0x41,0xC8,1, 0x0B, 0x0B };
+/* Reference-typed block results: null when the branch is taken, else ref.func. */
+static const uint8_t kReferenceBlocks[] = {
+    0x02,0x70, 0xD0,0x70, 0x20,0, 0x0D,0, 0x1A, 0xD2,1, 0x0B, 0xD1,
+    0x02,0x6F, 0xD0,0x6F, 0x0B, 0xD1, 0x41,10, 0x6C, 0x6A, 0x0B };
+static const uint8_t kInfiniteRecursion[] = { 0x20,0, 0x10,11, 0x0B };
+
+#define PROGRAM_FN(type, locals, code) {type, locals, code, sizeof(code)}
+static const ProgramFunction kControlFunctions[] = {
+    PROGRAM_FN(0, 0, kFib), PROGRAM_FN(0, 1, kSwitchLoop), PROGRAM_FN(3, 0, kMultiResult),
+    PROGRAM_FN(0, 0, kLoopResult), PROGRAM_FN(0, 0, kGlobalLoop), PROGRAM_FN(0, 0, kIndirect),
+    PROGRAM_FN(0, 1, kMemory), PROGRAM_FN(0, 1, kDivideLoop), PROGRAM_FN(0, 0, kNestedReturn),
+    PROGRAM_FN(0, 0, kIfUnreachable), PROGRAM_FN(0, 0, kReferenceBlocks), PROGRAM_FN(0, 0, kInfiniteRecursion)};
+#define CONTROL_FUNCTION_COUNT (sizeof(kControlFunctions) / sizeof(kControlFunctions[0]))
+
+static int control_program_open(Program* program, int sequences) {
+    return program_open(program, kControlTypes, sizeof(kControlTypes),
+                        kControlFunctions, (uint32_t)CONTROL_FUNCTION_COUNT,
+                        kControlSections, sizeof(kControlSections) / sizeof(kControlSections[0]), sequences);
+}
+
+/* Independent C models, so parity cannot hide a mistake shared by both paths.
+ * Returns the expected status; *value is the i32 result (first one for pairs). */
+static int control_expected(uint32_t function, i32 n, i32* global, i32* value) {
+    switch (function) {
+        case 0: {
+            i32 a = 0, b = 1;
+            for (i32 i = 0; i < n; ++i) { const i32 next = a + b; a = b; b = next; }
+            *value = a;
+            return FA_RUNTIME_OK;
+        }
+        case 1: {
+            u32 a = 0;
+            for (u32 i = (u32)n; i; --i) {
+                if ((i & 3U) == 0) a += 1U;
+                else if ((i & 3U) == 1U) a *= 3U;
+                a ^= i;
+            }
+            *value = (i32)a;
+            return FA_RUNTIME_OK;
+        }
+        case 2: *value = n ? 9 + n + 5 + n : 9 + 42 + 43; return FA_RUNTIME_OK;
+        case 3: *value = 7; return FA_RUNTIME_OK;
+        case 4: *global += 2 * (n > 1 ? n : 1); *value = *global; return FA_RUNTIME_OK;
+        case 5: {
+            static const uint32_t targets[] = {1, 3, 6};
+            return (n & 3) == 3 ? FA_RUNTIME_ERR_TRAP : control_expected(targets[n & 3], n, global, value);
+        }
+        case 6: *value = n + 1; return n < 8 ? FA_RUNTIME_OK : FA_RUNTIME_ERR_TRAP;
+        case 7:
+            *value = 0;
+            if (n >= 3) return FA_RUNTIME_ERR_TRAP;
+            do { *value += 100 / (n - 3); } while (--n > 0);
+            return FA_RUNTIME_OK;
+        case 8: *value = n > 11 ? n : 11; return FA_RUNTIME_OK;
+        case 9: *value = n & 1 ? 100 : 200; return n == 5 ? FA_RUNTIME_ERR_TRAP : FA_RUNTIME_OK;
+        case 10: *value = n ? 11 : 10; return FA_RUNTIME_OK;
+        default: *value = 0; return FA_RUNTIME_ERR_TRAP;
+    }
+}
+
+static int run_control_parity(uint32_t ops_per_chunk, uint32_t chunks, int code_cache) {
+    Program actual, expected;
+    if (!control_program_open(&actual, 1)) return 1;
+    if (!control_program_open(&expected, 0)) { program_close(&actual); return 1; }
+    actual.runtime->jit_context.config.max_ops_per_chunk = ops_per_chunk;
+    actual.runtime->jit_context.config.max_chunks_per_function = chunks;
+    if (!code_cache) actual.runtime->function_code_budget = 0;
+    int failed = 0;
+    i32 global = 0;
+    for (int pass = 0; pass < 3 && !failed; ++pass) {
+        for (uint32_t f = 0; f < CONTROL_FUNCTION_COUNT && !failed; ++f) {
+            for (i32 n = 0; n <= 12 && !failed; ++n) {
+                const fa_JobValue arg = test_i32_stack_value(n);
+                i32 value = 0;
+                int status = 0;
+                const int want = control_expected(f, n, &global, &value);
+                failed = !program_step_matches(&actual, &expected, f, &arg, 1, &status);
+                const fa_JobValue* result = fa_JobStack_peek(&actual.job->stack, f == 2 ? 1 : 0);
+                if ((want == FA_RUNTIME_OK) != (status == FA_RUNTIME_OK) ||
+                    (want == FA_RUNTIME_OK && (!result || result->kind != fa_job_value_i32 ||
+                                               result->payload.i32_value != value))) failed = 1;
+                if (expected.runtime->jit_sequence_ops != 0) failed = 1;
+                /* Warm full-size programs must stay in the executor. */
+                if (pass == 2 && ops_per_chunk >= 512 && f != 9 && f != 11 &&
+                    actual.runtime->jit_sequence_ops != actual.runtime->jit_stats.executed_ops) failed = 1;
+                if (failed) {
+                    fprintf(stderr, "control parity failed cap=%u function=%u n=%d pass=%d status=%d want=%d/%d ops=%llu/%llu\n",
+                            ops_per_chunk * chunks, f, n, pass, status, want, value,
+                            (unsigned long long)actual.runtime->jit_sequence_ops,
+                            (unsigned long long)actual.runtime->jit_stats.executed_ops);
+                }
+            }
+        }
+    }
+    program_close(&actual);
+    program_close(&expected);
+    return failed;
+}
+
+static int test_jit_sequence_control_parity(void) {
+    return run_control_parity(512, 8, 1);
+}
+
+/* Tiny caps put the prepared/unprepared border at every instruction. */
+static int test_jit_sequence_control_partial_programs(void) {
+    for (uint32_t cap = 1; cap <= 72; ++cap) {
+        if (run_control_parity(cap, 1, 1)) return 1;
+    }
+    return 0;
+}
+
+static int test_function_code_cache_disabled(void) {
+    return run_control_parity(512, 8, 0);
+}
+
+/* Default hotness thresholds: call-heavy code without loops must warm up. */
+static int test_jit_recursion_reaches_microcode(void) {
+    Program program;
+    if (!control_program_open(&program, 1)) return 1;
+    const fa_JitConfig defaults = fa_jit_default_config();
+    fa_JitConfig* config = &program.runtime->jit_context.config;
+    config->min_executed_ops = defaults.min_executed_ops;
+    config->min_hot_loop_hits = defaults.min_hot_loop_hits;
+    config->min_advantage_score = defaults.min_advantage_score;
+    const fa_JobValue arg = test_i32_stack_value(16);
+    const int status = fa_Runtime_executeJobWithArgs(program.runtime, program.job, 0, &arg, 1);
+    const fa_JobValue* value = fa_JobStack_peek(&program.job->stack, 0);
+    const int failed = status != FA_RUNTIME_OK || !value || value->payload.i32_value != 987 ||
+                       program.runtime->jit_sequence_ops * 2U < program.runtime->jit_stats.executed_ops;
+    program_close(&program);
+    return failed;
+}
+
+/* Two bodies that cannot be resident together call each other, so every call
+ * evicts the caller's program while its frame is still live. */
+static int test_jit_eviction_across_calls(void) {
+    ByteBuffer code[2] = {{0}, {0}};
+    ProgramFunction functions[2];
+    for (uint8_t f = 0; f < 2; ++f) {
+        /* Loop over the padding so prepared records run before the call. */
+        const uint8_t head[] = {0x41,3, 0x21,1, 0x03,0x40};
+        bb_write_bytes(&code[f], head, sizeof(head));
+        for (int i = 0; i < 200; ++i) {
+            const uint8_t pad[] = {0x41, 0, 0x1A};
+            bb_write_bytes(&code[f], pad, sizeof(pad));
+        }
+        /* n ? other(n-1) + n : 0 */
+        const uint8_t tail[] = {0x20,1, 0x41,1, 0x6B, 0x22,1, 0x0D,0, 0x0B,
+                                0x20,0, 0x04,0x7F, 0x20,0, 0x41,1, 0x6B, 0x10,(uint8_t)(1U - f),
+                                0x20,0, 0x6A, 0x05, 0x41,0, 0x0B, 0x0B};
+        bb_write_bytes(&code[f], tail, sizeof(tail));
+        functions[f].type = 0;
+        functions[f].i32_locals = 1;
+        functions[f].code = code[f].data;
+        functions[f].size = code[f].size;
+    }
+    Program actual, expected;
+    int failed = !program_open(&actual, kControlTypes, sizeof(kControlTypes), functions, 2, NULL, 0, 1);
+    if (!failed && !program_open(&expected, kControlTypes, sizeof(kControlTypes), functions, 2, NULL, 0, 0)) {
+        program_close(&actual);
+        failed = 1;
+    }
+    if (!failed) {
+        actual.runtime->jit_context.config.max_cache_percent = 0; /* 64 KiB floor */
+        const fa_JobValue arg = test_i32_stack_value(20);
+        uint64_t epoch = 0;
+        for (int pass = 0; pass < 3 && !failed; ++pass) {
+            epoch = actual.runtime->jit_program_epoch;
+            failed = !program_step_matches(&actual, &expected, 0, &arg, 1, NULL);
+            const fa_JobValue* value = fa_JobStack_peek(&actual.job->stack, 0);
+            if (!value || value->payload.i32_value != 210 || actual.runtime->jit_cache_bytes > 64U * 1024U) failed = 1;
+        }
+        if (actual.runtime->jit_program_epoch < epoch + 20U || !actual.runtime->jit_sequence_ops) failed = 1;
+        program_close(&actual);
+        program_close(&expected);
+    }
+    bb_free(&code[0]);
+    bb_free(&code[1]);
+    return failed;
+}
+
+/* A long body warms up across several storage growths, then stays resident. */
+static int test_jit_program_growth_keeps_records(void) {
+    ByteBuffer code = {0};
+    const int terms = 900;
+    bb_write_byte(&code, 0x41); bb_write_sleb32(&code, 0);
+    for (int i = 1; i <= terms; ++i) {
+        bb_write_byte(&code, 0x41); bb_write_sleb32(&code, i); bb_write_byte(&code, 0x6A);
+    }
+    bb_write_byte(&code, 0x0B);
+    const ProgramFunction function = {1, 0, code.data, code.size};
+    Program program;
+    int failed = !program_open(&program, kControlTypes, sizeof(kControlTypes), &function, 1, NULL, 0, 1);
+    if (!failed) {
+        /* Small-target RAM hints would cap the program below this body. */
+        program.runtime->jit_context.probe.ram_bytes = 1024ULL * 1024ULL * 1024ULL;
+        const uint64_t total = 2U * (uint64_t)terms + 2U;
+        for (int pass = 0; pass < 3 && !failed; ++pass) {
+            failed = !execute_expect_i32(program.runtime, program.job, 0, terms * (terms + 1) / 2) ||
+                     program.runtime->jit_stats.executed_ops != total;
+            const uint64_t grown = program.runtime->jit_program_prepare_calls;
+            if (pass == 0 ? (grown == 0 || grown > 16U)
+                          : (grown != 0 || program.runtime->jit_sequence_ops != total)) failed = 1;
+        }
+        program_close(&program);
+    }
+    bb_free(&code);
+    return failed;
+}
+
+/* A batch limit may stop between any two records and must resume exactly. */
+static int test_jit_sequence_batch_limit(void) {
+    enum { VALUES = 40, OPS = 2 * VALUES - 1 };
+    uint8_t opcodes[OPS];
+    int32_t map[OPS + 1];
+    for (int i = 0; i < OPS; ++i) opcodes[i] = i < VALUES ? 0x41 : 0x6A;
+    for (int failed = 0, limit = 1; limit <= OPS + 1; ++limit) {
+        fa_JitProgram program = {0};
+        fa_Runtime* runtime = fa_Runtime_init();
+        fa_Job* job = fa_Job_init();
+        failed = !runtime || !job || !fa_jit_prepare_program_from_opcodes(opcodes, OPS, &program);
+        for (int32_t i = 0; !failed && i < OPS; ++i) {
+            const i32 value = i + 1;
+            map[i] = i;
+            program.ops[i].source_pc = (uint32_t)i;
+            program.ops[i].next_pc = (uint32_t)i + 1U;
+            if (i < VALUES) {
+                memcpy(program.ops[i].immediate, &value, sizeof(value));
+                program.ops[i].arg_count = 1;
+                program.ops[i].arg_sizes[0] = program.ops[i].immediate_size = sizeof(value);
+            }
+        }
+        map[OPS] = -1;
+        uint32_t pc = 0;
+        size_t total = 0;
+        while (!failed && pc < OPS) {
+            size_t executed = 0, immediates = 0;
+            const uint32_t before = pc;
+            const int status = fa_jit_execute_sequence(&program, map, OPS + 1, &pc, (size_t)limit,
+                                                       runtime, job, &executed, &immediates);
+            /* Fusion may finish the record in flight, never start another. */
+            failed = status != FA_RUNTIME_OK || executed == 0 || executed > (size_t)limit + 3U || pc != before + executed;
+            total += executed;
+        }
+        const fa_JobValue* value = job ? fa_JobStack_peek(&job->stack, 0) : NULL;
+        if (!value || job->stack.size != 1 || value->payload.i32_value != VALUES * (VALUES + 1) / 2 || total != OPS) failed = 1;
+        fa_jit_program_free(&program);
+        if (job) fa_JobStack_free(&job->stack);
+        free(job);
+        fa_Runtime_free(runtime);
+        if (failed) return 1;
+    }
+    return 0;
+}
+
+static int bb_write_const(ByteBuffer* code, const fa_JobValue* value) {
+    switch (value->kind) {
+        case fa_job_value_i32:
+            return bb_write_byte(code, 0x41) && bb_write_sleb32(code, value->payload.i32_value);
+        case fa_job_value_i64: {
+            i64 v = value->payload.i64_value;
+            if (!bb_write_byte(code, 0x42)) return 0;
+            for (;;) {
+                const uint8_t low = (uint8_t)((u64)v & 0x7FU);
+                v = v < 0 ? ~(~v >> 7) : v >> 7;
+                const int done = (v == 0 && !(low & 0x40U)) || (v == -1 && (low & 0x40U));
+                if (!bb_write_byte(code, done ? low : (uint8_t)(low | 0x80U))) return 0;
+                if (done) return 1;
+            }
+        }
+        case fa_job_value_f32:
+            return bb_write_byte(code, 0x43) &&
+                   bb_write_bytes(code, (const uint8_t*)&value->payload.f32_value, sizeof(float));
+        default:
+            return bb_write_byte(code, 0x44) &&
+                   bb_write_bytes(code, (const uint8_t*)&value->payload.f64_value, sizeof(double));
+    }
+}
+
+/* Every binary operator with every operand source (register, local, constant,
+ * call result still on the public stack) and result sink (stack, set, tee). */
+static int test_jit_sequence_fused_binary_parity(void) {
+    enum { SHAPES = 5, SINKS = 3, CASES = SHAPES * SINKS };
+    int failed = 0;
+    for (unsigned op = 0x46; op <= 0xA6 && !failed; ++op) {
+        const uint8_t code = (uint8_t)op;
+        if ((op >= 0x67 && op <= 0x69) || op == 0x50 || (op >= 0x79 && op <= 0x7B) ||
+            (op >= 0x8B && op <= 0x91) || (op >= 0x99 && op <= 0x9F)) continue; /* unary */
+        for (unsigned edge = 0; edge < 5 && !failed; ++edge) {
+            fa_JobValue args[2] = {sequence_test_value(code, edge, 0), sequence_test_value(code, edge, 1)};
+            args[0].is_signed = args[1].is_signed = args[0].kind <= fa_job_value_i64;
+            const uint8_t operand = (uint8_t)(0x80U - args[0].kind); /* i32..f64 = 0x7F..0x7C */
+            const uint8_t result = op <= 0x66 ? (uint8_t)VALTYPE_I32 : operand;
+            /* 0: (T,T)->R   1: (T)->T */
+            const uint8_t types[] = {2, 0x60,2,operand,operand,1,result, 0x60,1,operand,1,operand};
+            ByteBuffer bodies[CASES + 1];
+            ProgramFunction functions[CASES + 1];
+            memset(bodies, 0, sizeof(bodies));
+            for (unsigned i = 0; i < CASES; ++i) {
+                ByteBuffer* b = &bodies[i];
+                const uint8_t first[] = {0x20, 0}, second[] = {0x20, 1}, nop = 0x01;
+                const uint8_t call[] = {0x10, CASES};
+                bb_write_bytes(b, first, 2);
+                switch (i / SINKS) {
+                    case 0: bb_write_byte(b, nop); bb_write_bytes(b, second, 2); break;
+                    case 1: bb_write_byte(b, nop); bb_write_const(b, &args[1]); break;
+                    case 2: bb_write_bytes(b, second, 2); break;
+                    case 3: bb_write_const(b, &args[1]); break;
+                    default: bb_write_bytes(b, call, 2); bb_write_bytes(b, second, 2); break;
+                }
+                bb_write_byte(b, code);
+                /* Sinks reuse parameter 0 when the types agree, else local 2. */
+                const uint8_t slot = result == operand ? 0 : 2;
+                if (i % SINKS == 1) {
+                    const uint8_t set[] = {0x21, slot, 0x20, slot};
+                    bb_write_bytes(b, set, sizeof(set));
+                } else if (i % SINKS == 2) {
+                    const uint8_t tee[] = {0x22, slot, 0x1A, 0x20, slot};
+                    bb_write_bytes(b, tee, sizeof(tee));
+                }
+                bb_write_byte(b, 0x0B);
+                functions[i].type = 0;
+                functions[i].i32_locals = 1;
+            }
+            const uint8_t identity[] = {0x20, 0, 0x0B};
+            bb_write_bytes(&bodies[CASES], identity, sizeof(identity));
+            functions[CASES].type = 1;
+            functions[CASES].i32_locals = 0;
+            for (unsigned i = 0; i <= CASES; ++i) {
+                functions[i].code = bodies[i].data;
+                functions[i].size = bodies[i].size;
+            }
+            Program actual, expected;
+            failed = !program_open(&actual, types, sizeof(types), functions, CASES + 1, NULL, 0, 1);
+            if (!failed && !program_open(&expected, types, sizeof(types), functions, CASES + 1, NULL, 0, 0)) {
+                program_close(&actual);
+                failed = 1;
+            }
+            for (unsigned i = 0; i < CASES && !failed; ++i) {
+                for (int pass = 0; pass < 4 && !failed; ++pass) {
+                    failed = !program_step_matches(&actual, &expected, i, args, 2, NULL);
+                }
+                if (failed) fprintf(stderr, "fused parity failed opcode=%02x edge=%u shape=%u sink=%u\n",
+                                    op, edge, i / SINKS, i % SINKS);
+            }
+            program_close(&actual);
+            program_close(&expected);
+            for (unsigned i = 0; i <= CASES; ++i) bb_free(&bodies[i]);
+        }
+    }
+    return failed;
+}
+
+static int test_jit_sequence_fused_load_parity(void) {
+    ByteBuffer bodies[14];
+    ProgramFunction functions[14];
+    memset(bodies, 0, sizeof(bodies));
+    uint8_t types[1 + 14 * 5] = {14};
+    for (uint8_t i = 0; i < 14; ++i) {
+        static const uint8_t results[] = {0x7F,0x7E,0x7D,0x7C,0x7F,0x7F,0x7F,0x7F,0x7E,0x7E,0x7E,0x7E,0x7E,0x7E};
+        const uint8_t type[] = {0x60, 1, 0x7F, 1, results[i]};
+        memcpy(types + 1 + i * 5U, type, sizeof(type));
+        const uint8_t code[] = {0x20, 0, (uint8_t)(0x28 + i), 0, 3, 0x0B};
+        bb_write_bytes(&bodies[i], code, sizeof(code));
+        functions[i].type = i;
+        functions[i].i32_locals = 0;
+        functions[i].code = bodies[i].data;
+        functions[i].size = bodies[i].size;
+    }
+    const ProgramSection memory = {SECTION_MEMORY, kControlMemory, sizeof(kControlMemory)};
+    Program actual, expected;
+    int failed = !program_open(&actual, types, sizeof(types), functions, 14, &memory, 1, 1);
+    if (!failed && !program_open(&expected, types, sizeof(types), functions, 14, &memory, 1, 0)) {
+        program_close(&actual);
+        failed = 1;
+    }
+    if (!failed) {
+        for (size_t i = 0; i < 65536; ++i) {
+            actual.runtime->memories[0].data[i] = expected.runtime->memories[0].data[i] = (uint8_t)(i * 37U + 11U);
+        }
+        static const i32 addresses[] = {0, 1, 65536 - 11, 65536 - 4, 65536 - 3, 65536, -1, 9};
+        for (uint32_t f = 0; f < 14 && !failed; ++f) {
+            for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]) && !failed; ++i) {
+                const fa_JobValue arg = test_i32_stack_value(addresses[i]);
+                failed = !program_step_matches(&actual, &expected, f, &arg, 1, NULL);
+                if (failed) fprintf(stderr, "fused load parity failed opcode=%02x address=%d\n", 0x28 + f, addresses[i]);
+            }
+        }
+        program_close(&actual);
+        program_close(&expected);
+    }
+    for (int i = 0; i < 14; ++i) bb_free(&bodies[i]);
+    return failed;
+}
+
+/* Fused records skip intermediate pushes. Near the operand cap they must still
+ * fail on exactly the instruction that the unfused program fails on. The
+ * callees fuse while the stack is shallow, then run again just below the cap. */
+static int test_jit_sequence_fused_depth_cap(void) {
+    static const uint8_t two_locals[] = {0x20,0, 0x20,0, 0x6A, 0x0B};
+    static const uint8_t register_local[] = {0x20,0, 0x01, 0x20,0, 0x6A, 0x0B};
+    static const uint8_t register_const[] = {0x20,0, 0x01, 0x41,21, 0x6A, 0x0B};
+    int failed = 0;
+    for (size_t room = 0; room <= 3 && !failed; ++room) {
+        for (uint8_t callee = 1; callee <= 3 && !failed; ++callee) {
+            ByteBuffer code = {0};
+            const uint8_t one[] = {0x41, 1};
+            for (size_t i = 0; i + room < FA_JOB_STACK_MAX_DEPTH; ++i) bb_write_bytes(&code, one, sizeof(one));
+            const uint8_t tail[] = {0x20,0, 0x10,callee, 0x0F, 0x0B};
+            bb_write_bytes(&code, tail, sizeof(tail));
+            const ProgramFunction functions[] = {
+                {0, 0, code.data, code.size}, PROGRAM_FN(0, 0, two_locals),
+                PROGRAM_FN(0, 0, register_local), PROGRAM_FN(0, 0, register_const)};
+            Program actual, expected;
+            failed = !program_open(&actual, kControlTypes, sizeof(kControlTypes), functions, 4, NULL, 0, 1);
+            if (!failed && !program_open(&expected, kControlTypes, sizeof(kControlTypes), functions, 4, NULL, 0, 0)) {
+                program_close(&actual);
+                failed = 1;
+            }
+            if (!failed) {
+                const fa_JobValue arg = test_i32_stack_value(21);
+                int status = 0;
+                for (int pass = 0; pass < 4 && !failed; ++pass) {
+                    failed = !program_step_matches(&actual, &expected, callee, &arg, 1, &status) || status != FA_RUNTIME_OK;
+                }
+                failed = failed || !program_step_matches(&actual, &expected, 0, &arg, 1, &status) ||
+                         (status == FA_RUNTIME_OK) != (room >= 2);
+                if (failed) fprintf(stderr, "fused depth cap failed room=%zu callee=%u\n", room, callee);
+                program_close(&actual);
+                program_close(&expected);
+            }
+            bb_free(&code);
+        }
+    }
+    return failed;
+}
+
+/* Reference globals start as null, as a function, or as a copy of another. */
+static int test_global_reference_initializers(void) {
+    static const uint8_t globals[] = {
+        4, 0x6F,0,0xD0,0x6F,0x0B, 0x70,1,0xD0,0x70,0x0B, 0x70,0,0xD2,1,0x0B, 0x70,1,0x23,2,0x0B };
+    /* 0: is_null(g0) + 10 * is_null(g1) + 100 * is_null(g2), then g1 = g3 */
+    static const uint8_t check[] = {
+        0x23,0, 0xD1, 0x23,1, 0xD1, 0x41,10, 0x6C, 0x6A, 0x23,2, 0xD1, 0x41,0xE4,0, 0x6C, 0x6A,
+        0x23,3, 0x24,1, 0x0B };
+    static const uint8_t other[] = {0x41,0, 0x0B};
+    const ProgramFunction functions[] = {PROGRAM_FN(1, 0, check), PROGRAM_FN(1, 0, other)};
+    const ProgramSection section = {SECTION_GLOBAL, globals, sizeof(globals)};
+    Program program;
+    if (!program_open(&program, kControlTypes, sizeof(kControlTypes), functions, 2, &section, 1, 1)) return 1;
+    uint32_t function_index = 0;
+    int failed = !execute_expect_i32(program.runtime, program.job, 0, 11) ||
+                 !execute_expect_i32(program.runtime, program.job, 0, 1) ||
+                 !fa_funcref_decode_u32(program.runtime->globals[1].payload.ref_value, &function_index) ||
+                 function_index != 1;
+    program_close(&program);
+
+    /* Wrong null type, ref.func in an externref, and a function past the end. */
+    static const uint8_t invalid[][6] = {
+        {1, 0x70,0,0xD0,0x6F,0x0B}, {1, 0x6F,0,0xD2,1,0x0B}, {1, 0x70,0,0xD2,2,0x0B}};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]) && !failed; ++i) {
+        const ProgramSection bad = {SECTION_GLOBAL, invalid[i], sizeof(invalid[i])};
+        if (program_open(&program, kControlTypes, sizeof(kControlTypes), functions, 2, &bad, 1, 1)) {
+            program_close(&program);
+            failed = 1;
+        }
+    }
+    return failed;
+}
+
+/* env.v is an imported mutable v128; the rest cover every other value type. */
+static const uint8_t kStateImports[] = {1, 1,'m', 1,'v', 3, VALTYPE_V128, 1};
+/* 0: funcref 4..8   1: externref 2 */
+static const uint8_t kStateTables[] = {2, 0x70, 1, 4, 8, 0x6F, 0, 2};
+static const uint8_t kStateGlobals[] = {
+    7, 0x7F,1,0x41,1,0x0B, 0x7E,1,0x42,2,0x0B, 0x7D,1,0x43,0,0,0,0,0x0B, 0x7C,1,0x44,0,0,0,0,0,0,0,0,0x0B,
+    0x7F,0,0x41,55,0x0B, 0x6F,1,0xD0,0x6F,0x0B, 0x70,1,0xD0,0x70,0x0B };
+static const ProgramSection kStateSections[] = {
+    {SECTION_IMPORT, kStateImports, sizeof(kStateImports)},
+    {SECTION_TABLE, kStateTables, sizeof(kStateTables)},
+    {SECTION_GLOBAL, kStateGlobals, sizeof(kStateGlobals)}};
+enum { STATE_V128, STATE_I32, STATE_I64, STATE_F32, STATE_F64, STATE_CONST, STATE_EXTERN, STATE_FUNC, STATE_GLOBALS };
+
+static int state_program_open(Program* program) {
+    /* 0: call through the table slot n   1: n + 1   2: n * 2 */
+    static const uint8_t dispatch[] = {0x20,0, 0x20,0, 0x11,0,0, 0x0B};
+    static const uint8_t increment[] = {0x20,0, 0x41,1, 0x6A, 0x0B};
+    static const uint8_t twice[] = {0x20,0, 0x41,2, 0x6C, 0x0B};
+    const ProgramFunction functions[] = {
+        PROGRAM_FN(0, 0, dispatch), PROGRAM_FN(0, 0, increment), PROGRAM_FN(0, 0, twice)};
+    return program_open(program, kControlTypes, sizeof(kControlTypes), functions, 3, kStateSections, 3, 1);
+}
+
+static int state_dispatch(Program* program, i32 slot, i32* value) {
+    const fa_JobValue arg = test_i32_stack_value(slot);
+    const int status = fa_Runtime_executeJobWithArgs(program->runtime, program->job, 0, &arg, 1);
+    const fa_JobValue* result = fa_JobStack_peek(&program->job->stack, 0);
+    *value = result && status == FA_RUNTIME_OK ? result->payload.i32_value : -1;
+    return status;
+}
+
+/* Tables survive a simulated reboot: size after growth, nulls, and functions. */
+static int test_spill_envelope_table_roundtrip(void) {
+    Program source, target;
+    if (!state_program_open(&source)) return 1;
+    if (!state_program_open(&target)) { program_close(&source); return 1; }
+    int failed = 1;
+    uint8_t blob[128], bad[sizeof(blob)];
+    size_t size = 0, written = 0;
+    fa_RuntimeTable* table = &source.runtime->tables[0];
+    fa_RuntimeTable* restored = &target.runtime->tables[0];
+    /* Same allocation and limits as table.grow by one. */
+    fa_ptr* grown = (fa_ptr*)calloc(5, sizeof(fa_ptr));
+    if (!grown) goto done;
+    free(table->data);
+    table->data = grown;
+    table->size = 5;
+    if (!fa_funcref_encode_u32(1, &grown[1]) || !fa_funcref_encode_u32(2, &grown[4])) goto done;
+
+    size = fa_Runtime_serializedTableSize(source.runtime, 0);
+    if (size != FA_SPILL_HEADER_BYTES + FA_SPILL_TABLE_BODY_HEADER_BYTES + 5U * 4U || size > sizeof(blob)) goto done;
+    if (fa_Runtime_serializeTable(source.runtime, 0, blob, size - 1, &written) || written != 0) goto done;
+    if (!fa_Runtime_serializeTable(source.runtime, 0, blob, sizeof(blob), &written) || written != size) goto done;
+    {
+        static const uint8_t layout[] = {'F','Y','S','M', 1,0, 3,0, 36,0,0,0,0,0,0,0,
+                                         0x70,1,0,0, 5,0,0,0, 8,0,0,0, 0,0,0,0,
+                                         0,0,0,0, 2,0,0,0, 0,0,0,0, 0,0,0,0, 3,0,0,0};
+        if (size != sizeof(layout) || memcmp(blob, layout, sizeof(layout))) goto done;
+    }
+
+    /* Every rejected blob must leave the target exactly as it was. */
+    for (size_t cut = 0; cut < size; ++cut) {
+        if (fa_Runtime_deserializeTable(target.runtime, 0, blob, cut)) goto done;
+    }
+    {
+        /* magic, version, kind, payload, elem type, has_max, size below the
+         * initial 4, size above the payload, max, then a function past the end */
+        static const struct { size_t offset; uint8_t value; } corruptions[] = {
+            {0, 'X'}, {4, 9}, {6, FA_SPILL_KIND_GLOBALS}, {8, 32}, {16, 0x6F}, {17, 0}, {20, 3}, {20, 6}, {24, 7}, {48, 4}};
+        for (size_t i = 0; i < sizeof(corruptions) / sizeof(corruptions[0]); ++i) {
+            memcpy(bad, blob, size);
+            bad[corruptions[i].offset] = corruptions[i].value;
+            if (fa_Runtime_deserializeTable(target.runtime, 0, bad, size)) goto done;
+        }
+    }
+    if (restored->size != 4 || restored->data[1] != 0) goto done;
+    restored->is_host = true; /* host buffers are never replaced */
+    if (fa_Runtime_deserializeTable(target.runtime, 0, blob, size)) goto done;
+    restored->is_host = false;
+    if (fa_Runtime_deserializeTable(target.runtime, 1, blob, size) ||
+        fa_Runtime_deserializeTable(target.runtime, 2, blob, size)) goto done;
+
+    if (!fa_Runtime_deserializeTable(target.runtime, 0, blob, size) || restored->size != 5) goto done;
+    {
+        i32 value = 0;
+        if (state_dispatch(&target, 1, &value) != FA_RUNTIME_OK || value != 2 ||
+            state_dispatch(&target, 4, &value) != FA_RUNTIME_OK || value != 8 ||
+            state_dispatch(&target, 0, &value) == FA_RUNTIME_OK ||
+            state_dispatch(&target, 5, &value) == FA_RUNTIME_OK) goto done;
+    }
+
+    /* Externref tables persist only while every element is null. */
+    size = fa_Runtime_serializedTableSize(source.runtime, 1);
+    if (!fa_Runtime_serializeTable(source.runtime, 1, blob, sizeof(blob), &written) || written != size ||
+        !fa_Runtime_deserializeTable(target.runtime, 1, blob, size)) goto done;
+    blob[size - 4] = 1;
+    if (fa_Runtime_deserializeTable(target.runtime, 1, blob, size)) goto done;
+    source.runtime->tables[1].data[1] = (fa_ptr)&source;
+    if (fa_Runtime_serializeTable(source.runtime, 1, blob, sizeof(blob), &written) || written != 0) goto done;
+    failed = 0;
+done:
+    program_close(&source);
+    program_close(&target);
+    return failed;
+}
+
+static int test_spill_envelope_globals_roundtrip(void) {
+    Program source, target;
+    if (!state_program_open(&source)) return 1;
+    if (!state_program_open(&target)) { program_close(&source); return 1; }
+    int failed = 1;
+    uint8_t blob[256], bad[sizeof(blob)];
+    size_t written = 0;
+    const size_t records = FA_SPILL_HEADER_BYTES + FA_SPILL_GLOBALS_BODY_HEADER_BYTES;
+    const size_t size = fa_Runtime_serializedGlobalsSize(source.runtime);
+    fa_JobValue* from = source.runtime->globals;
+    fa_JobValue* to = target.runtime->globals;
+    fa_JobValue before[STATE_GLOBALS];
+    if (source.runtime->globals_count != STATE_GLOBALS || size > sizeof(blob) ||
+        size != records + STATE_GLOBALS * FA_SPILL_GLOBAL_RECORD_BYTES) goto done;
+    from[STATE_V128].payload.v128_value.low = 0x0102030405060708ULL;
+    from[STATE_V128].payload.v128_value.high = 0x1112131415161718ULL;
+    from[STATE_I32].payload.i32_value = -123456;
+    from[STATE_I64].payload.i64_value = INT64_MIN + 5;
+    from[STATE_F32].payload.f32_value = -0.0f;
+    from[STATE_F64].payload.f64_value = NAN;
+    from[STATE_CONST].payload.i32_value = 77; /* not module state: must not travel */
+    if (!fa_funcref_encode_u32(2, &from[STATE_FUNC].payload.ref_value)) goto done;
+
+    if (fa_Runtime_serializeGlobals(source.runtime, blob, size - 1, &written) || written != 0) goto done;
+    if (!fa_Runtime_serializeGlobals(source.runtime, blob, sizeof(blob), &written) || written != size) goto done;
+    {
+        const uint8_t* i32_record = blob + records + STATE_I32 * FA_SPILL_GLOBAL_RECORD_BYTES;
+        static const uint8_t layout[] = {0x7F,1,0,0,0,0,0,0, 0xC0,0x1D,0xFE,0xFF, 0,0,0,0,0,0,0,0,0,0,0,0};
+        if (fa_spill_get_u16(blob + 6) != FA_SPILL_KIND_GLOBALS || memcmp(i32_record, layout, sizeof(layout))) goto done;
+    }
+
+    memcpy(before, to, sizeof(before));
+    for (size_t cut = 0; cut < size; ++cut) {
+        if (fa_Runtime_deserializeGlobals(target.runtime, blob, cut)) goto done;
+    }
+    {
+        /* The last record is the funcref, so earlier values would already have
+         * been written if validation and commit were mixed. */
+        const size_t last = records + STATE_FUNC * FA_SPILL_GLOBAL_RECORD_BYTES;
+        const size_t external = records + STATE_EXTERN * FA_SPILL_GLOBAL_RECORD_BYTES;
+        const struct { size_t offset; uint8_t value; } corruptions[] = {
+            {0, 'X'}, {4, 9}, {6, FA_SPILL_KIND_TABLE}, {8, 1}, {16, 7}, {records, 0x7F},
+            {records + 1, 0}, {last, 0x6F}, {last + 8, 4}, {last + 11, 0xFF}, {external + 8, 1}};
+        for (size_t i = 0; i < sizeof(corruptions) / sizeof(corruptions[0]); ++i) {
+            memcpy(bad, blob, size);
+            bad[corruptions[i].offset] = corruptions[i].value;
+            if (fa_Runtime_deserializeGlobals(target.runtime, bad, size)) goto done;
+        }
+    }
+    if (memcmp(before, to, sizeof(before))) goto done;
+
+    if (!fa_Runtime_deserializeGlobals(target.runtime, blob, size) || to[STATE_CONST].payload.i32_value != 55) goto done;
+    for (int i = 0; i < STATE_GLOBALS; ++i) {
+        if (i != STATE_CONST && (to[i].kind != from[i].kind ||
+            memcmp(&to[i].payload, &from[i].payload, from[i].bit_width / 8U))) goto done;
+    }
+    from[STATE_EXTERN].payload.ref_value = (fa_ptr)&source;
+    if (fa_Runtime_serializeGlobals(source.runtime, blob, sizeof(blob), &written) || written != 0) goto done;
+    failed = 0;
+done:
+    program_close(&source);
+    program_close(&target);
+    return failed;
+}
+
+/* A binding made before attach must survive attach and later re-attach. */
+static int test_host_bind_before_attach(void) {
+    static const uint8_t bytes[] = {
+        0,'a','s','m',1,0,0,0, 1,7,1,0x60,2,0x7F,0x7F,1,0x7F,
+        2,16,1,3,'e','n','v',8,'h','o','s','t','_','a','d','d',0,0,
+        3,2,1,0, 10,10,1,8,0, 0x20,0, 0x20,1, 0x10,0, 0x0B };
+    WasmModule* module = load_module_from_bytes(bytes, sizeof(bytes));
+    fa_Runtime* runtime = fa_Runtime_init();
+    int failed = !module || !runtime ||
+                 fa_Runtime_bindHostFunction(runtime, "env", "host_add", host_add, NULL) != FA_RUNTIME_OK;
+    for (int attach = 0; attach < 2 && !failed; ++attach) {
+        failed = fa_Runtime_attachModule(runtime, module) != FA_RUNTIME_OK;
+        fa_Job* job = failed ? NULL : fa_Runtime_createJob(runtime);
+        const fa_JobValue args[] = {test_i32_stack_value(30), test_i32_stack_value(12)};
+        const fa_JobValue* value = NULL;
+        if (!job || fa_Runtime_executeJobWithArgs(runtime, job, 1, args, 2) != FA_RUNTIME_OK ||
+            !(value = fa_JobStack_peek(&job->stack, 0)) || value->payload.i32_value != 42) failed = 1;
+    }
+    cleanup_job(runtime, NULL, module, NULL, NULL);
     return failed;
 }
 
@@ -3616,6 +4456,48 @@ static int run_trunc_sat_f64_i32_case(double value, uint8_t sub, i32 expected) {
  * 0xFC 0x03 unsigned): NaN -> 0, +/-inf and overflow clamp to the type bounds,
  * negatives clamp to 0 for the unsigned form. Locks in the runtime handlers
  * that the floating_point smoke fixture only touches on the in-range path. */
+/* Trapping truncations at the exact limits, on both execution paths. */
+static int test_trunc_trap_boundaries(void) {
+    static const struct { uint8_t opcode; double value; int traps; i64 expected; } cases[] = {
+        {0xAA, 2147483648.0, 1, 0}, {0xAA, 2147483647.9, 0, INT32_MAX}, {0xAA, -2147483648.9, 0, INT32_MIN},
+        {0xAA, -2147483649.0, 1, 0}, {0xAA, NAN, 1, 0}, {0xAA, INFINITY, 1, 0},
+        {0xAB, -0.9, 0, 0}, {0xAB, -1.0, 1, 0}, {0xAB, 4294967295.5, 0, -1}, {0xAB, 4294967296.0, 1, 0},
+        {0xB0, 9223372036854775808.0, 1, 0}, {0xB0, 9223372036854774784.0, 0, 9223372036854774784LL},
+        {0xB0, -9223372036854775808.0, 0, INT64_MIN}, {0xB0, -9223372036854777856.0, 1, 0}, {0xB0, NAN, 1, 0},
+        {0xB1, -0.9, 0, 0}, {0xB1, -1.0, 1, 0}, {0xB1, 18446744073709549568.0, 0, -2048},
+        {0xB1, 18446744073709551616.0, 1, 0}, {0xB1, -INFINITY, 1, 0},
+        /* f32 sources: 2^31, 2^32, 2^63 and 2^64 are exact in single precision */
+        {0xA8, 2147483648.0, 1, 0}, {0xA8, 2147483520.0, 0, 2147483520}, {0xA9, -0.5, 0, 0},
+        {0xA9, 4294967296.0, 1, 0}, {0xAE, 9223372036854775808.0, 1, 0}, {0xAF, 18446744073709551616.0, 1, 0},
+        {0xAF, -0.5, 0, 0}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint8_t opcode = cases[i].opcode;
+        const int from_f32 = opcode == 0xA8 || opcode == 0xA9 || opcode == 0xAE || opcode == 0xAF;
+        const uint8_t types[] = {1, 0x60, 1, from_f32 ? 0x7D : 0x7C, 1, opcode <= 0xAB ? 0x7F : 0x7E};
+        const uint8_t code[] = {0x20, 0, opcode, 0x0B};
+        const ProgramFunction function = PROGRAM_FN(0, 0, code);
+        fa_JobValue arg = from_f32 ? sample_arg_f32((f32)cases[i].value) : sample_arg_f64(cases[i].value);
+        Program actual, expected;
+        if (!program_open(&actual, types, sizeof(types), &function, 1, NULL, 0, 1)) return 1;
+        if (!program_open(&expected, types, sizeof(types), &function, 1, NULL, 0, 0)) { program_close(&actual); return 1; }
+        int failed = 0;
+        for (int pass = 0; pass < 3 && !failed; ++pass) {
+            int status = 0;
+            failed = !program_step_matches(&actual, &expected, 0, &arg, 1, &status) ||
+                     (status != FA_RUNTIME_OK) != cases[i].traps;
+            const fa_JobValue* result = fa_JobStack_peek(&actual.job->stack, 0);
+            if (!failed && !cases[i].traps) {
+                failed = !result || (opcode <= 0xAB ? (i64)result->payload.i32_value : result->payload.i64_value) != cases[i].expected;
+            }
+        }
+        if (failed) fprintf(stderr, "truncation boundary failed opcode=%02x value=%g\n", opcode, cases[i].value);
+        program_close(&actual);
+        program_close(&expected);
+        if (failed) return 1;
+    }
+    return 0;
+}
+
 static int test_trunc_sat_f64_i32_saturation(void) {
     const double inf = (double)INFINITY;
     const double nan_value = (double)NAN;
@@ -3926,6 +4808,34 @@ static int test_wasm_sample_stats_pipeline(void) {
                                           args,
                                           (uint32_t)(sizeof(args) / sizeof(args[0])),
                                           sample_arg_f64(7.9224987970405749));
+}
+
+static int test_wasm_sample_calls_fib(void) {
+    const char* exports[] = { "sample_fib", "_sample_fib" };
+    fa_JobValue args[] = { sample_arg_i32(15) };
+    return run_wasm_sample_export_checked("call_suite.wasm", "test_wasm_sample_calls_fib", exports,
+        sizeof(exports) / sizeof(exports[0]), args, 1, sample_arg_i32(610));
+}
+
+static int test_wasm_sample_calls_gcd_sum(void) {
+    const char* exports[] = { "sample_gcd_sum", "_sample_gcd_sum" };
+    fa_JobValue args[] = { sample_arg_i32(360) };
+    return run_wasm_sample_export_checked("call_suite.wasm", "test_wasm_sample_calls_gcd_sum", exports,
+        sizeof(exports) / sizeof(exports[0]), args, 1, sample_arg_i32(3780));
+}
+
+static int test_wasm_sample_calls_quicksort(void) {
+    const char* exports[] = { "sample_quicksort_checksum", "_sample_quicksort_checksum" };
+    fa_JobValue args[] = { sample_arg_i32(500), sample_arg_i32(7) };
+    return run_wasm_sample_export_checked("call_suite.wasm", "test_wasm_sample_calls_quicksort", exports,
+        sizeof(exports) / sizeof(exports[0]), args, 2, sample_arg_i32(-795493008));
+}
+
+static int test_wasm_sample_calls_dispatch(void) {
+    const char* exports[] = { "sample_dispatch_loop", "_sample_dispatch_loop" };
+    fa_JobValue args[] = { sample_arg_i32(1000), sample_arg_i32(42) };
+    return run_wasm_sample_export_checked("call_suite.wasm", "test_wasm_sample_calls_dispatch", exports,
+        sizeof(exports) / sizeof(exports[0]), args, 2, sample_arg_i32(-983950299));
 }
 
 static int test_div_by_zero_trap(void) {
@@ -7356,11 +8266,15 @@ static int test_loop_label_result(void) {
     bb_write_sleb32(&instructions, 1);
     bb_write_byte(&instructions, 0x21);
     bb_write_uleb(&instructions, 0);
+    /* The loop label takes the loop's parameters (none), so the back edge
+     * discards this operand; only falling out of the loop yields its i32. */
     bb_write_byte(&instructions, 0x41);
-    bb_write_sleb32(&instructions, 7);
+    bb_write_sleb32(&instructions, 99);
     bb_write_byte(&instructions, 0x0C);
     bb_write_uleb(&instructions, 1);
     bb_write_byte(&instructions, 0x0B);
+    bb_write_byte(&instructions, 0x41);
+    bb_write_sleb32(&instructions, 7);
     bb_write_byte(&instructions, 0x0B);
     bb_write_byte(&instructions, 0x6A);
     bb_write_byte(&instructions, 0x0B);
@@ -7785,6 +8699,17 @@ static const TestCase kTestCases[] = {
     TEST_CASE("test_jit_sequence_memory_parity", "jit", "src/fa_ops_sequence.c (serial boundaries)", test_jit_sequence_memory_parity),
     TEST_CASE("test_jit_sequence_callback_eviction", "jit", "src/fa_ops_sequence.c (serial boundaries)", test_jit_sequence_callback_eviction),
     TEST_CASE("test_jit_sequence_depth_cap", "jit", "src/fa_jit.c (resource and stack limits)", test_jit_sequence_depth_cap),
+    TEST_CASE("test_jit_sequence_batch_limit", "jit", "src/fa_ops_sequence.c (batch limits)", test_jit_sequence_batch_limit),
+    TEST_CASE("test_jit_sequence_control_parity", "jit", "src/fa_ops_sequence.c (control flow, calls, globals)", test_jit_sequence_control_parity),
+    TEST_CASE("test_jit_sequence_control_partial_programs", "jit", "src/fa_ops_sequence.c (control flow at every program cap)", test_jit_sequence_control_partial_programs),
+    TEST_CASE("test_jit_sequence_fused_binary_parity", "jit", "src/fa_ops_sequence.c (operand fusion)", test_jit_sequence_fused_binary_parity),
+    TEST_CASE("test_jit_sequence_fused_load_parity", "jit", "src/fa_ops_sequence.c (load fusion)", test_jit_sequence_fused_load_parity),
+    TEST_CASE("test_jit_sequence_fused_depth_cap", "jit", "src/fa_ops_sequence.c (operand fusion stack limits)", test_jit_sequence_fused_depth_cap),
+    TEST_CASE("test_jit_recursion_reaches_microcode", "jit", "src/fa_runtime.c (hot function entries)", test_jit_recursion_reaches_microcode),
+    TEST_CASE("test_jit_eviction_across_calls", "jit", "src/fa_runtime.c (program eviction under live frames)", test_jit_eviction_across_calls),
+    TEST_CASE("test_jit_program_growth_keeps_records", "jit", "src/fa_jit.c (fa_jit_program_extend)", test_jit_program_growth_keeps_records),
+    TEST_CASE("test_function_code_cache_disabled", "control", "src/fa_runtime.c (function code cache)", test_function_code_cache_disabled),
+    TEST_CASE("test_host_bind_before_attach", "host-import", "src/fa_runtime.c (host binding lifetime)", test_host_bind_before_attach),
     TEST_CASE("test_jit_probe_snapshot", "jit", "src/fa_jit.c (resource and stack limits)", test_jit_probe_snapshot),
     TEST_CASE("test_jit_program_opcode_roundtrip", "jit", "src/fa_jit.c (opcode serialization)", test_jit_program_opcode_roundtrip),
     TEST_CASE("test_spill_envelope_jit_roundtrip", "offload", "src/fa_jit.c (versioned spill envelope), fa_jit_program_serialize/deserialize", test_spill_envelope_jit_roundtrip),
@@ -7798,6 +8723,8 @@ static const TestCase kTestCases[] = {
     TEST_CASE("test_jit_eviction_trap_reload_cycles", "offload", "src/fa_runtime.c (jit eviction/load), trap hooks", test_jit_eviction_trap_reload_cycles),
     TEST_CASE("test_memory_grow_spill_load_roundtrip", "offload", "src/fa_runtime.c (memory grow + spill/load), fa_Runtime_loadMemory", test_memory_grow_spill_load_roundtrip),
     TEST_CASE("test_spill_envelope_memory_roundtrip", "offload", "src/fa_runtime.c (versioned memory spill envelope), fa_Runtime_serializeMemory/deserializeMemory", test_spill_envelope_memory_roundtrip),
+    TEST_CASE("test_spill_envelope_table_roundtrip", "offload", "src/fa_runtime.c (versioned table spill envelope)", test_spill_envelope_table_roundtrip),
+    TEST_CASE("test_spill_envelope_globals_roundtrip", "offload", "src/fa_runtime.c (versioned globals spill envelope)", test_spill_envelope_globals_roundtrip),
     TEST_CASE("test_wasm_sample_arithmetic", "wasm-sample", "wasm_samples/build/arithmetic.wasm", test_wasm_sample_arithmetic),
     TEST_CASE("test_wasm_sample_arithmetic_mul_add", "wasm-sample", "wasm_samples/build/arithmetic.wasm", test_wasm_sample_arithmetic_mul_add),
     TEST_CASE("test_wasm_sample_control_flow", "wasm-sample", "wasm_samples/build/control_flow.wasm", test_wasm_sample_control_flow),
@@ -7831,6 +8758,10 @@ static const TestCase kTestCases[] = {
     TEST_CASE("test_wasm_sample_stats_prime_count", "wasm-sample", "wasm_samples/build/stats_suite.wasm", test_wasm_sample_stats_prime_count),
     TEST_CASE("test_wasm_sample_stats_matrix_checksum", "wasm-sample", "wasm_samples/build/stats_suite.wasm", test_wasm_sample_stats_matrix_checksum),
     TEST_CASE("test_wasm_sample_stats_pipeline", "wasm-sample", "wasm_samples/build/stats_suite.wasm", test_wasm_sample_stats_pipeline),
+    TEST_CASE("test_wasm_sample_calls_fib", "wasm-sample", "wasm_samples/src/call_suite.c|.rs (recursion)", test_wasm_sample_calls_fib),
+    TEST_CASE("test_wasm_sample_calls_gcd_sum", "wasm-sample", "wasm_samples/src/call_suite.c|.rs (calls in a loop)", test_wasm_sample_calls_gcd_sum),
+    TEST_CASE("test_wasm_sample_calls_quicksort", "wasm-sample", "wasm_samples/src/call_suite.c|.rs (recursion over memory)", test_wasm_sample_calls_quicksort),
+    TEST_CASE("test_wasm_sample_calls_dispatch", "wasm-sample", "wasm_samples/src/call_suite.c|.rs (call_indirect in a loop)", test_wasm_sample_calls_dispatch),
     TEST_CASE("test_job_register_forwarding_window", "job-window", "src/fa_job.c (hybrid operand window + contiguous spill)", test_job_register_forwarding_window),
     TEST_CASE("test_job_stack_depth_limit", "job-window", "src/fa_job.c (bounded operand depth)", test_job_stack_depth_limit),
     TEST_CASE("test_job_register_backend_ordering", "job-window", "src/fa_job.c (fixed/window spill ordering)", test_job_register_backend_ordering),
@@ -7865,6 +8796,7 @@ static const TestCase kTestCases[] = {
     TEST_CASE("test_simd_i8x16_add", "simd", "src/fa_ops.c (i8x16.add)", test_simd_i8x16_add),
     TEST_CASE("test_simd_i8x16_replace_extract", "simd", "src/fa_ops.c (lane ops)", test_simd_i8x16_replace_extract),
     TEST_CASE("test_simd_trunc_sat_f32x4", "simd", "src/fa_ops.c (trunc sat)", test_simd_trunc_sat_f32x4),
+    TEST_CASE("test_trunc_trap_boundaries", "convert", "src/fa_ops_helpers.c (trunc_f64_to_i32/i64 limits)", test_trunc_trap_boundaries),
     TEST_CASE("test_trunc_sat_f64_i32_saturation", "convert", "src/fa_ops.c (scalar trunc_sat 0xFC 0x00-0x07)", test_trunc_sat_f64_i32_saturation),
     TEST_CASE("test_simd_v128_bitwise_xor", "simd", "src/fa_ops.c (op_simd_bitwise)", test_simd_v128_bitwise_xor),
     TEST_CASE("test_simd_i16x8_add", "simd", "src/fa_ops.c (op_simd_i16x8)", test_simd_i16x8_add),
@@ -7897,6 +8829,7 @@ static const TestCase kTestCases[] = {
     TEST_CASE("test_ref_ops_basic", "refs", "src/fa_runtime.c (decode), src/fa_ops.c (ref ops)", test_ref_ops_basic),
     TEST_CASE("test_global_get_set", "globals", "src/fa_ops.c (global.get/set)", test_global_get_set),
     TEST_CASE("test_global_get_initializer", "globals", "src/fa_runtime.c (global init)", test_global_get_initializer),
+    TEST_CASE("test_global_reference_initializers", "globals", "src/fa_wasm.c (ref.null/ref.func initializers)", test_global_reference_initializers),
     TEST_CASE("test_global_import_initializer", "globals", "src/fa_runtime.c (imported globals)", test_global_import_initializer),
     TEST_CASE("test_global_set_immutable_trap", "globals", "src/fa_ops.c (global.set)", test_global_set_immutable_trap),
     TEST_CASE("test_global_set_type_mismatch_trap", "globals", "src/fa_ops.c (global.set type check)", test_global_set_type_mismatch_trap),

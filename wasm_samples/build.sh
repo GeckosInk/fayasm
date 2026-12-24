@@ -193,6 +193,14 @@ build_all_with_emcc() {
         -Wl,--export=sample_prime_count \
         -Wl,--export=sample_matrix_checksum \
         -Wl,--export=sample_stats_pipeline
+
+    # Recursion, calls in loops, and indirect dispatch; doubles as the call
+    # benchmark (studies/runtime/benchmark_stats.py --suite calls).
+    build_with_emcc call_suite.c call_suite.wasm \
+        -Wl,--export=sample_fib \
+        -Wl,--export=sample_gcd_sum \
+        -Wl,--export=sample_quicksort_checksum \
+        -Wl,--export=sample_dispatch_loop
 }
 
 if command -v "${EMCC_BIN}" >/dev/null 2>&1; then
@@ -223,6 +231,7 @@ if [ -z "${toolchain:-}" ] && command -v "${RUSTC_BIN}" >/dev/null 2>&1; then
     build_with_rustc memory_ops.rs memory_ops.wasm
     build_with_rustc integer_ops.rs integer_ops.wasm
     build_with_rustc stats_suite.rs stats_suite.wasm
+    build_with_rustc call_suite.rs call_suite.wasm
     toolchain="rustc (${RUST_TARGET}) fallback"
 fi
 
@@ -241,3 +250,4 @@ echo "  - ${OUT_DIR}/indirect_dispatch.wasm"
 echo "  - ${OUT_DIR}/memory_ops.wasm"
 echo "  - ${OUT_DIR}/integer_ops.wasm"
 echo "  - ${OUT_DIR}/stats_suite.wasm"
+echo "  - ${OUT_DIR}/call_suite.wasm"

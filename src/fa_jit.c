@@ -110,6 +110,7 @@ fa_JitConfig fa_jit_default_config(void) {
     config.max_cache_percent = 4U;
     config.max_ops_per_chunk = 512U;
     config.max_chunks = 64U;
+    config.max_chunks_per_function = 8U;
     config.min_hot_loop_hits = 16U;
     config.min_executed_ops = 1024ULL;
     config.min_advantage_score = 0.55f;
@@ -140,6 +141,9 @@ fa_JitBudget fa_jit_compute_budget(const fa_JitProbe* probe, const fa_JitConfig*
     budget.cache_budget_bytes = clamp_u64(cache, 64ULL * 1024ULL, probe->ram_bytes / 2ULL);
     budget.max_ops_per_chunk = config->max_ops_per_chunk;
     budget.max_chunks = config->max_chunks;
+    const uint32_t chunks = config->max_chunks_per_function ? config->max_chunks_per_function : 1U;
+    budget.max_ops_per_function = config->max_ops_per_chunk > UINT32_MAX / chunks
+        ? UINT32_MAX : config->max_ops_per_chunk * chunks;
     return budget;
 }
 
@@ -251,6 +255,7 @@ bool fa_jit_prepare_op(const fa_WasmOp* descriptor, fa_JitPreparedOp* out) {
     }
     memset(out, 0, sizeof(*out));
     out->descriptor = descriptor;
+    out->span = 1;
     out->sequence_operation = fa_ops_sequence_operation(descriptor->id);
     const Operation* mc_steps = NULL;
     uint8_t mc_count = 0;
@@ -258,15 +263,49 @@ bool fa_jit_prepare_op(const fa_WasmOp* descriptor, fa_JitPreparedOp* out) {
         if (mc_count > FA_JIT_MAX_STEPS_PER_OP) {
             mc_count = FA_JIT_MAX_STEPS_PER_OP;
         }
-        memcpy(out->steps, mc_steps, (size_t)mc_count * sizeof(Operation));
+        out->steps = mc_steps;
         out->step_count = mc_count;
         return true;
     }
     if (!descriptor->operation) {
         return false;
     }
-    out->steps[0] = descriptor->operation;
+    out->steps = &descriptor->operation;
     out->step_count = 1;
+    return true;
+}
+
+bool fa_jit_program_extend(fa_JitProgram* program, const uint8_t* opcodes,
+                           size_t opcode_count, size_t capacity) {
+    if (!program || !opcodes || opcode_count < program->count) {
+        return false;
+    }
+    if (opcode_count > program->capacity) {
+        if (capacity < opcode_count) {
+            capacity = opcode_count;
+        }
+        if (capacity > SIZE_MAX / sizeof(fa_JitPreparedOp)) {
+            return false;
+        }
+        fa_JitPreparedOp* ops = (fa_JitPreparedOp*)realloc(program->ops, capacity * sizeof(*ops));
+        if (!ops) {
+            return false;
+        }
+        program->ops = ops;
+        program->capacity = capacity;
+        /* Links point into the storage that just moved. */
+        for (size_t i = 0; i < program->count; ++i) {
+            ops[i].link = NULL;
+            ops[i].branch_link = NULL;
+        }
+    }
+    while (program->count < opcode_count) {
+        const fa_WasmOp* descriptor = fa_get_op(opcodes[program->count]);
+        if (!descriptor || !fa_jit_prepare_op(descriptor, &program->ops[program->count])) {
+            return false;
+        }
+        program->count++;
+    }
     return true;
 }
 
@@ -275,18 +314,9 @@ bool fa_jit_prepare_program_from_opcodes(const uint8_t* opcodes, size_t opcode_c
         return false;
     }
     fa_jit_program_free(program);
-    program->ops = (fa_JitPreparedOp*)calloc(opcode_count, sizeof(fa_JitPreparedOp));
-    if (!program->ops) {
+    if (!fa_jit_program_extend(program, opcodes, opcode_count, opcode_count)) {
+        fa_jit_program_free(program);
         return false;
-    }
-    program->capacity = opcode_count;
-    for (size_t i = 0; i < opcode_count; ++i) {
-        const fa_WasmOp* descriptor = fa_get_op(opcodes[i]);
-        if (!descriptor || !fa_jit_prepare_op(descriptor, &program->ops[i])) {
-            fa_jit_program_free(program);
-            return false;
-        }
-        program->count++;
     }
     return true;
 }
@@ -432,7 +462,7 @@ OP_RETURN_TYPE fa_jit_execute_prepared_op(const fa_JitPreparedOp* prepared, stru
     if (!prepared || !prepared->descriptor) {
         return FA_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    if (prepared->step_count == 0) {
+    if (prepared->step_count == 0 || !prepared->steps) {
         return FA_RUNTIME_ERR_UNIMPLEMENTED_OPCODE;
     }
     if (prepared->step_count == 1 && prepared->steps[0]) {
@@ -455,5 +485,7 @@ size_t fa_jit_program_estimate_bytes(const fa_JitProgram* program) {
     if (!program || !program->ops) {
         return 0;
     }
-    return program->count * sizeof(fa_JitPreparedOp);
+    /* Growth reserves spare records; charge what is actually resident. */
+    const size_t records = program->capacity > program->count ? program->capacity : program->count;
+    return records * sizeof(fa_JitPreparedOp);
 }

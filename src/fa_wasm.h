@@ -77,7 +77,8 @@ typedef struct {
 typedef enum {
     WASM_GLOBAL_INIT_NONE = 0,
     WASM_GLOBAL_INIT_CONST = 1,
-    WASM_GLOBAL_INIT_GET = 2
+    WASM_GLOBAL_INIT_GET = 2,
+    WASM_GLOBAL_INIT_REF_NULL = 3
 } WasmGlobalInitKind;
 typedef struct {
     uint8_t valtype;
@@ -183,4 +184,7 @@ int wasm_load_globals(WasmModule* module);
 int wasm_load_elements(WasmModule* module);
 int wasm_load_data(WasmModule* module);
 uint8_t* wasm_load_function_body(WasmModule* module, uint32_t func_idx);
+/* Borrow a body from an in-memory module without copying it. Returns NULL for
+ * disk-backed modules, imports, and out-of-range bodies. */
+const uint8_t* wasm_function_body_view(const WasmModule* module, uint32_t func_idx);
 void wasm_print_info(WasmModule* module);

@@ -3,73 +3,38 @@
 #include <string.h> // For memset
 #include <stdio.h>  // For NULL if not in stdlib.h for some compilers
 
-// --- Helper LEB128 decoders for memory buffers ---
+// --- Helper LEB128 decoder ---
 
-static uint32_t read_uleb128_from_memory(const uint8_t* buffer, uint32_t buffer_size, 
-                                         uint32_t* current_offset_ptr, uint32_t* bytes_read_count) {
+/* Strict 32-bit LEB128: at most five bytes, all inside the loaded body, and the
+ * final byte may not carry bits outside the 32-bit value. Failure leaves the
+ * PC and *value unchanged and reports zero bytes. */
+static int stream_read_leb32(WasmInstructionStream* stream, int is_signed, uint32_t* value, uint32_t* bytes_read) {
     uint32_t result = 0;
-    uint32_t shift = 0;
-    uint8_t byte;
-    *bytes_read_count = 0;
-    uint32_t local_offset = *current_offset_ptr;
-
-    do {
-        if (local_offset >= buffer_size) {
-            // Signal error: Read out of bounds
-            // The caller should check bytes_read_count or a return code if this were more robust
-            *current_offset_ptr = local_offset;
-            // Mark as an error or return a sentinel if the function could return errors
-            return 0; // Or handle error appropriately
+    *bytes_read = 0;
+    for (uint32_t count = 0; count < 5U; ++count) {
+        if (stream->pc >= stream->bytecode_size || count >= stream->bytecode_size - stream->pc) {
+            return -1; // Truncated
         }
-        byte = buffer[local_offset++];
-        (*bytes_read_count)++;
-
-        result |= ((uint32_t)(byte & 0x7F) << shift);
-        shift += 7;
-    } while ((byte & 0x80) && (shift < 32)); // Max 5 bytes for 32-bit ULEB128
-
-    if ((byte & 0x80) && (shift >=32)) {
-        // Malformed: ULEB128 for 32-bit integer is too long
-        // Handle error
-    }
-
-    *current_offset_ptr = local_offset;
-    return result;
-}
-
-static int32_t read_sleb128_from_memory(const uint8_t* buffer, uint32_t buffer_size,
-                                        uint32_t* current_offset_ptr, uint32_t* bytes_read_count) {
-    uint32_t result = 0;
-    uint32_t shift = 0;
-    uint8_t byte;
-    *bytes_read_count = 0;
-    uint32_t local_offset = *current_offset_ptr;
-
-    do {
-        if (local_offset >= buffer_size) {
-            *current_offset_ptr = local_offset;
-            return 0; // Error
+        const uint8_t byte = stream->function_bytecode[stream->pc + count];
+        const uint32_t shift = count * 7U;
+        result |= (uint32_t)(byte & 0x7FU) << shift;
+        if (byte & 0x80U) {
+            continue;
         }
-        byte = buffer[local_offset++];
-        (*bytes_read_count)++;
-
-        result |= ((uint32_t)(byte & 0x7FU) << shift);
-        shift += 7;
-    } while ((byte & 0x80) && (shift < 32));
-
-    if ((byte & 0x80) && (shift >=32)) {
-        // Malformed: SLEB128 for 32-bit integer is too long
-        // Handle error
+        if (count == 4U) {
+            const uint8_t unused = is_signed ? (uint8_t)(byte & 0x78U) : (uint8_t)(byte & 0x70U);
+            if (unused != 0 && !(is_signed && unused == 0x78U)) {
+                return -1; // Value does not fit 32 bits
+            }
+        } else if (is_signed && (byte & 0x40U)) {
+            result |= UINT32_MAX << (shift + 7U);
+        }
+        stream->pc += count + 1U;
+        *bytes_read = count + 1U;
+        *value = result;
+        return 0;
     }
-
-    if ((shift < 32) && (byte & 0x40)) { // Sign extend
-        result |= UINT32_MAX << shift;
-    }
-
-    *current_offset_ptr = local_offset;
-    int32_t signed_result = 0;
-    memcpy(&signed_result, &result, sizeof(result));
-    return signed_result;
+    return -1; // Too many continuation bytes
 }
 
 
@@ -175,8 +140,7 @@ int wasm_instruction_stream_advance_pc(WasmInstructionStream* stream, uint32_t n
     if (!stream || !stream->is_loaded) {
         return -1;
     }
-    if (stream->pc + num_bytes > stream->bytecode_size) { // Check for overflow and bounds
-        // Potentially set PC to bytecode_size to indicate end, or error out
+    if (num_bytes > stream->bytecode_size - stream->pc) { // pc never exceeds the size
         return -1; // New PC would be out of bounds
     }
     stream->pc += num_bytes;
@@ -198,27 +162,18 @@ int wasm_instruction_stream_read_uleb128(WasmInstructionStream* stream, uint32_t
     if (!stream || !stream->is_loaded || !value || !bytes_read) {
         return -1;
     }
-    uint32_t initial_pc = stream->pc;
-    *value = read_uleb128_from_memory(stream->function_bytecode, stream->bytecode_size, &stream->pc, bytes_read);
-    
-    if (*bytes_read == 0 || stream->pc > stream->bytecode_size) { // Error during read or went out of bounds
-        stream->pc = initial_pc; // Restore PC
-        return -1;
-    }
-    return 0;
+    return stream_read_leb32(stream, 0, value, bytes_read);
 }
 
 int wasm_instruction_stream_read_sleb128(WasmInstructionStream* stream, int32_t* value, uint32_t* bytes_read) {
     if (!stream || !stream->is_loaded || !value || !bytes_read) {
         return -1;
     }
-    uint32_t initial_pc = stream->pc;
-    *value = read_sleb128_from_memory(stream->function_bytecode, stream->bytecode_size, &stream->pc, bytes_read);
-
-    if (*bytes_read == 0 || stream->pc > stream->bytecode_size) { // Error during read or went out of bounds
-        stream->pc = initial_pc; // Restore PC
+    uint32_t bits = 0;
+    if (stream_read_leb32(stream, 1, &bits, bytes_read) != 0) {
         return -1;
     }
+    memcpy(value, &bits, sizeof(bits));
     return 0;
 }
 
